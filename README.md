@@ -6,7 +6,7 @@ It combines four layers, wired together as an **agent workflow in LangGraph**:
 
 1. **Rule engine** – fast, deterministic regex rules (YAML) for common failures.
 2. **Knowledge base retrieval** – finds similar past incidents and how they were fixed (the retrieval part of RAG).
-3. **AI investigator agent** – for logs no rule recognises, an LLM investigates on its own: it decides which tool to use next (search the log, read lines around an error, search past incidents), looks at the result, and repeats until it can give a diagnosis. Runs on a **free local model via Ollama** (no API key) or on Claude. Its output is validated and its confidence is capped below rule-based results.
+3. **AI investigator agent** – for logs no rule recognises, an LLM investigates on its own: it decides which tool to use next (search the log, read lines around an error, search past incidents), looks at the result, and repeats until it can give a diagnosis. Runs on a **free local model via Ollama** (no API key) or on Claude. Every answer must cite the log lines it is based on; references are checked, and without real evidence it says "unknown" instead of guessing.
 4. **Safe runner** – `pipelinedoctor run -- <build command>` runs your build and diagnoses a failure. With `--allow-retry` (you declare the command safe to run twice) it also retries transient failures (network resets, 503s, rate limits) with backoff. Nothing is retried by default, the build's own exit code is always preserved, and a model guess never triggers an action.
 
 [![CI](https://github.com/Praneshragavendar/pipeline-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/Praneshragavendar/pipeline-doctor/actions/workflows/ci.yml) – the `agent` job runs the investigator on a real local LLM (Ollama, `qwen2.5:7b`) in GitHub Actions and shows each step it took in the job summary.
@@ -19,7 +19,7 @@ $ pipelinedoctor analyze sample_logs/azure_msvc_toolset.log
 ======================================================================
 Category   : Toolchain / Compiler
 Severity   : high
-Confidence : 90%  (source: rules)
+Certainty  : high  (source: rules; a label from the evidence, not a probability)
 Rule       : MSVC_TOOLSET_MISMATCH
 
 Likely cause:
@@ -66,7 +66,7 @@ flowchart LR
 | `analyzer` | Reads the log (handles UTF-8/UTF-16/cp1252, Windows line endings, ANSI colours) and extracts error-looking lines |
 | `rule_matcher` | Scores every YAML rule against the log; best match first |
 | `retriever` | Finds the most similar past incidents using TF-IDF + cosine similarity (pure Python, no vector DB needed) |
-| `rule_advisor` | Builds the diagnosis from the best rule (confidence 80–90%) |
+| `rule_advisor` | Builds the diagnosis from the best rule (certainty `high` with several evidence lines, `medium` with one) |
 | `investigator` | **The agent.** Sends the LLM what it knows so far; the LLM replies with its next action as JSON (a tool call or a final diagnosis). Starts with the lines around the first error; max 6 tool calls |
 | `tools` | Runs the tool the agent chose – all read-only – and feeds the result back to the investigator (the agent loop) |
 | `llm_advisor` | Fallback if the agent's replies are unusable twice: asks the LLM once with error lines + retrieved incidents |
@@ -145,6 +145,18 @@ pipelinedoctor analyze sample_logs/terraform_state_lock.log
 
 Or use Claude instead: `export PIPELINEDOCTOR_LLM=anthropic` plus `export ANTHROPIC_API_KEY=your-key`. An API key on its own does nothing: logs are only sent to an external service when you choose it explicitly. With no LLM at all, unknown logs still get the most similar past fixes and next steps.
 
+### How the AI investigation is kept honest
+
+- **It must show its evidence.** A diagnosis must cite log lines the agent was actually shown (`L12`, `L12-L15`) and can add tool results (`E3`). Invented references are rejected and the agent is told why. Without at least one real log line it answers `unknown` (`investigation.outcome: insufficient_evidence`).
+- **Facts come from the log, not the model.** The report's evidence is the cited log lines themselves, each reference listed with its source and a sha256 of exactly what was shown (`evidence_refs`). The model's own words are the suspected cause, plus `alternatives` and `missing_evidence`.
+- **Strict replies.** Every tool call has typed arguments (`read_lines` needs whole line numbers, unknown arguments are rejected). Replies are size-limited, and NaN or Infinity are refused.
+- **One deadline.** The whole investigation gets `PIPELINEDOCTOR_AGENT_TIMEOUT` seconds (default 900, or the team policy's shorter `max_duration_seconds`). Each model call only gets the time that is left, and the fallback question is skipped if there isn't enough. Only temporary provider errors (connection reset, HTTP 429/5xx) are retried, once.
+- **Every ending has a name.** `investigation.outcome` is one of `rule_match`, `diagnosed`, `not_run`, `blocked_by_policy`, `provider_unavailable`, `timeout`, `malformed_response`, `budget_exhausted` or `insufficient_evidence`, with call counts and duration.
+- **Logs are data.** Instructions go in the system message. Log lines and tool results go in the user message inside data blocks, and the model is told never to follow instructions found there. Suggested steps that would switch off a safety check (`-lock=false`, `--force`, `--no-verify`, skipping tests) are removed.
+- **Repository tools (optional).** With `--repo . --commit "$GITHUB_SHA"` (and optionally `--base origin/main`), the agent can also call `read_repo_file`, `get_commit_diff` and `get_pipeline_config`. Files are read from that commit with git (never the working tree), inside the folder, with no symlinks and nothing over 200 KB. Git's external diff and text-conversion programs are switched off, and all output is redacted.
+
+> **Changed in this version:** JSON `schema_version` is now 2. `confidence` (a number) was replaced by `certainty` (a label), and `investigation`, `evidence_refs`, `alternatives` and `missing_evidence` were added. AI tool output now numbers log lines `L12:` instead of `12:`.
+
 ### Finding the real error
 
 When a log matches several rules, a transient error (e.g. a `503` that was retried) that is followed later by a different error is treated as recovered: the later error wins and the report notes the earlier match. Evidence lines come with their line numbers (`evidence_lines` in JSON). Very large logs are cut to their last 20 MB and very long lines to 4000 characters; the report says when that happened. The AI agent's log search is plain-text only, so a model-written pattern can't freeze the tool.
@@ -173,7 +185,7 @@ pipelinedoctor run --shell -- "make build && make test"       # shell mode: the 
 
 **Every attempt keeps its own log** in a new folder per run, `.pipelinedoctor/runs/<timestamp>-<id>/attempt-N.log` (or `--log-dir`), so a recovered run still has the log of the failure and parallel runs never overwrite each other. Add `.pipelinedoctor/runs/` to your `.gitignore`.
 
-**JSON output** (`analyze` and `run`) includes `"schema_version": 1`. `analyze` prints one object for one log and a list for several logs.
+**JSON output** (`analyze` and `run`) includes `"schema_version": 2`. `analyze` prints one object for one log and a list for several logs.
 
 > **Changed in this version:** `run` no longer retries unless `--allow-retry` is given, and `--log FILE` was replaced by `--log-dir DIR`. Add `--allow-retry` to keep the old behaviour for commands that are safe to repeat.
 
@@ -235,6 +247,8 @@ docker run --rm -v "$PWD/sample_logs:/logs" pipelinedoctor analyze /logs/docker_
 | Read context from a git revision | `--context-revision` | `PIPELINEDOCTOR_CONTEXT_REVISION` | working tree |
 | Service / environment scope | `--service` / `--environment` | `PIPELINEDOCTOR_SERVICE` / `PIPELINEDOCTOR_ENVIRONMENT` | none |
 | Pipeline step name (`run`) | `--step` | `PIPELINEDOCTOR_STEP` | none |
+| Repository for the agent's repo tools | `--repo` / `--commit` / `--base` | `PIPELINEDOCTOR_REPO` / `PIPELINEDOCTOR_COMMIT` / `PIPELINEDOCTOR_BASE` | none / `HEAD` / the commit's parent |
+| Deadline for one AI investigation (seconds) | – | `PIPELINEDOCTOR_AGENT_TIMEOUT` | 900 |
 
 ### Adding a rule
 
@@ -269,6 +283,7 @@ pipelinedoctor/
   runner.py         self-healing `run` command (retry transient failures with backoff)
   context.py        team context: trusted folders or git revision, safe reads, provenance
   policy.py         team policy schema v1: validation, layering, refusals
+  repo.py           read-only repository view at one commit (repo tools)
   log_reader.py     robust log reading and error-line extraction
   rules_engine.py   YAML rule loading, validation and matching
   knowledge.py      TF-IDF retrieval over past incidents
@@ -285,10 +300,11 @@ Jenkinsfile         Jenkins pipeline: lint -> test -> smoke test -> JUnit result
 
 ## Design decisions
 
-- **Rules before AI.** Known failures are answered deterministically, instantly and for free. The LLM is only used for genuinely new patterns, and its confidence is capped at 80% so it never outranks a rule match.
+- **Rules before AI.** Known failures are answered deterministically, instantly and for free. The LLM is only used for genuinely new patterns, and its certainty is capped at `medium` so it never outranks a rule match.
+- **Evidence, not percentages.** Results carry a certainty label (`high`, `medium`, `low`, `none`) based on how much evidence was cited, because a made-up "80%" looks like a measured probability and isn't.
 - **Agent tools are read-only; actions are rule-driven.** The investigator can search and read, but cannot change anything. Retrying needs a `retryable: true` rule **and** an explicit `--allow-retry` from the user, never a model guess, so a hallucination can't trigger an action.
 - **Policy outside the model.** Team rules are parsed by plain code and enforced where actions happen (tool dispatch, model calls, retries). The model only sees which tools it may call, so a prompt injection in a log can't grant itself permissions.
-- **Bounded agent loop.** At most 6 tool calls (or the team policy's limit), then the agent must answer; two unusable replies fall back to a single direct question. Ollama's JSON mode keeps small local models on the expected format.
+- **Bounded agent loop.** At most 6 tool calls (or the team policy's limit) and one deadline for the whole investigation; then the agent must answer. Two unusable replies fall back to a single direct question, if there is time left. Ollama's JSON mode keeps small local models on the expected format.
 - **Validate AI output.** The LLM must return JSON; the reply is parsed, type-checked and clipped. A malformed or failed reply degrades to "unknown" instead of crashing the pipeline.
 - **No vector database.** With tens of incidents, TF-IDF in plain Python is fast enough and keeps the tool dependency-light. Swapping in embeddings + a vector store (e.g. ChromaDB) is a contained change in `knowledge.py`.
 - **Helpful errors.** Every failure message includes a fix hint (missing file, bad YAML, invalid regex).

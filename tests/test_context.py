@@ -202,7 +202,7 @@ def test_agent_reads_context_and_report_records_provenance(tmp_path, monkeypatch
         {"thought": "team notes", "action": "get_context", "args": {"section": "Escalation"}},
         {"thought": "done", "action": "final", "args": {
             "category": "Deployment", "cause": "sync-assets failed.", "fix_hints": ["Ask the backend owner"],
-            "confidence": 0.5}}])
+            "evidence": ["L4"], "certainty": "low"}}])
     doctor = Doctor(context=load(make_ctx(tmp_path)))
     diagnosis = doctor.diagnose(UNKNOWN)
     assert diagnosis.agent_trace[0]["action"] == "get_context"

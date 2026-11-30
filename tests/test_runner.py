@@ -168,7 +168,7 @@ def test_cli_json_stdout_is_only_json(tmp_path, capsys):
                  "--no-llm", "--format", "json", "--"] + cmd)
     captured = capsys.readouterr()
     data = json.loads(captured.out)
-    assert code == 0 and data["schema_version"] == 1 and data["healed"] is True
+    assert code == 0 and data["schema_version"] == 2 and data["healed"] is True
     assert "Connection reset by peer" in captured.err
 
 

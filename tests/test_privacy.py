@@ -63,10 +63,11 @@ def test_prompt_sent_to_the_llm_has_no_secrets(tmp_path, monkeypatch):
     monkeypatch.setenv("PIPELINEDOCTOR_LLM", "ollama")
     prompts = []
 
-    def fake_chat(prompt, timeout=None):
-        prompts.append(prompt)
+    def fake_chat(prompt, timeout=None, system=None):
+        prompts.append(f"{system}\n{prompt}")
         return json.dumps({"thought": "done", "action": "final", "args": {
-            "category": "Auth", "cause": "Key rejected.", "fix_hints": ["check the deploy key"], "confidence": 0.5}})
+            "category": "Auth", "cause": "Key rejected.", "fix_hints": ["check the deploy key"], "evidence": ["L1"],
+            "certainty": "low"}})
     monkeypatch.setattr(llm, "chat", fake_chat)
     text = LOG.replace("error: Permission denied (publickey)", "QX-417 unexpected failure")
     d = Doctor().diagnose(write(tmp_path, text))

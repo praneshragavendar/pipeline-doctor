@@ -20,8 +20,9 @@ def scripted(monkeypatch, replies):
     prompts = []
     queue = list(replies)
 
-    def fake_chat(prompt, timeout=None):
-        prompts.append(prompt)
+    def fake_chat(prompt, timeout=None, system=None):
+        # Recorded as one string: instructions first, then the data the model was given.
+        prompts.append(f"{system}\n\n{prompt}" if system else prompt)
         reply = queue.pop(0) if queue else queue_last[0]
         return reply if isinstance(reply, str) else json.dumps(reply)
 
@@ -37,14 +38,15 @@ def test_agent_investigates_with_tools_then_diagnoses(monkeypatch):
         {"thought": "done", "action": "final", "args": {
             "category": "Deployment / Asset sync", "cause": "sync-assets returned QX-417 and triggered a rollback.",
             "fix_hints": ["Look up QX-417 in deploy-helper docs", "Re-run sync-assets with verbose logs"],
-            "confidence": 0.95}},
+            "evidence": ["L4", "L5"], "certainty": "high"}},
     ])
     diagnosis = Doctor().diagnose(UNKNOWN)
 
     assert diagnosis.status == "diagnosed"
     assert diagnosis.source == "agent"
     assert diagnosis.llm.startswith("ollama:")
-    assert diagnosis.confidence == llm.MAX_LLM_CONFIDENCE  # 0.95 is capped
+    assert diagnosis.certainty == "medium"  # a model's "high" is capped
+    assert diagnosis.evidence_lines == [4, 5] and diagnosis.investigation["outcome"] == "diagnosed"
     assert [s["action"] for s in diagnosis.agent_trace] == ["search_log", "read_lines", "final"]
     assert "QX-417" in diagnosis.agent_trace[0]["result"]
     # The agent sees the result of each tool call in its next prompt.
@@ -53,7 +55,7 @@ def test_agent_investigates_with_tools_then_diagnoses(monkeypatch):
 
 def test_agent_must_answer_when_tool_budget_is_used(monkeypatch):
     calls = [{"thought": "look", "action": "search_log", "args": {"pattern": "error"}}] * investigator.MAX_TOOL_CALLS
-    final = {"thought": "ok", "action": "final", "args": {"category": "X", "cause": "y", "fix_hints": ["a"], "confidence": 0.4}}
+    final = {"thought": "ok", "action": "final", "args": {"category": "X", "cause": "y", "fix_hints": ["a"], "evidence": ["L4"], "certainty": "medium"}}
     prompts = scripted(monkeypatch, calls + [final])
     diagnosis = Doctor().diagnose(UNKNOWN)
     assert diagnosis.source == "agent"
@@ -64,7 +66,9 @@ def test_agent_must_answer_when_tool_budget_is_used(monkeypatch):
 def test_agent_that_never_answers_falls_back_to_one_shot(monkeypatch):
     # Always asks for another tool, even after the budget is gone.
     scripted(monkeypatch, [{"thought": "more", "action": "search_log", "args": {"pattern": "x"}}])
-    monkeypatch.setattr(llm, "diagnose", lambda e, i: {"category": "C", "cause": "c", "fix_hints": [], "confidence": 0.5})
+    monkeypatch.setattr(llm, "diagnose", lambda e, i, **k: {"category": "C", "cause": "c", "fix_hints": ["h"],
+                                                            "evidence": ["L6"], "certainty": "low",
+                                                            "alternatives": [], "missing_evidence": []})
     diagnosis = Doctor().diagnose(UNKNOWN)
     assert diagnosis.source == "llm"
     assert len(diagnosis.agent_trace) == investigator.MAX_TOOL_CALLS
@@ -73,7 +77,7 @@ def test_agent_that_never_answers_falls_back_to_one_shot(monkeypatch):
 def test_agent_recovers_from_one_bad_reply(monkeypatch):
     scripted(monkeypatch, [
         "sorry, I am not sure",
-        {"thought": "ok", "action": "final", "args": {"category": "C", "cause": "c", "fix_hints": ["h"], "confidence": 0.5}},
+        {"thought": "ok", "action": "final", "args": {"category": "C", "cause": "c", "fix_hints": ["h"], "evidence": ["L4"], "certainty": "medium"}},
     ])
     assert Doctor().diagnose(UNKNOWN).source == "agent"
 
@@ -92,7 +96,7 @@ def test_known_failures_never_call_the_llm(monkeypatch):
 def test_reports_show_the_investigation(monkeypatch):
     scripted(monkeypatch, [
         {"thought": "check | pipes", "action": "search_log", "args": {"pattern": "rollback"}},
-        {"thought": "done", "action": "final", "args": {"category": "C", "cause": "c", "fix_hints": ["h"], "confidence": 0.5}},
+        {"thought": "done", "action": "final", "args": {"category": "C", "cause": "c", "fix_hints": ["h"], "evidence": ["L4"], "certainty": "medium"}},
     ])
     diagnosis = Doctor().diagnose(UNKNOWN)
     assert "How the agent investigated" in to_text(diagnosis)
@@ -101,7 +105,8 @@ def test_reports_show_the_investigation(monkeypatch):
 
 
 def test_parse_action_accepts_top_level_final_and_rejects_unknown_tools():
-    action, args, _ = investigator.parse_action('{"action": "final", "cause": "c", "category": "k"}')
+    action, args, _ = investigator.parse_action(
+        '{"action": "final", "cause": "c", "category": "k", "fix_hints": ["h"], "evidence": ["L1"], "certainty": "low"}')
     assert action == "final" and args["cause"] == "c"
     with pytest.raises(investigator.AgentError):
         investigator.parse_action('{"action": "rm_rf", "args": {}}')
@@ -111,9 +116,9 @@ def test_parse_action_accepts_top_level_final_and_rejects_unknown_tools():
 
 def test_tools_are_safe_with_bad_input():
     text = "line one\nERROR (boom) here\nline three"
-    assert "2: ERROR (boom) here" in investigator.tool_search_log(text, "(boom")  # invalid regex is escaped
+    assert "L2: ERROR (boom) here" in investigator.tool_search_log(text, "(boom")  # invalid regex is escaped
     assert "no lines match" in investigator.tool_search_log(text, "missing")
-    assert investigator.tool_read_lines(text, 2, 999).splitlines() == ["2: ERROR (boom) here", "3: line three"]
+    assert investigator.tool_read_lines(text, 2, 999).splitlines() == ["L2: ERROR (boom) here", "L3: line three"]
     assert "must be line numbers" in investigator.tool_read_lines(text, "a", "b")
     assert "only has 3 lines" in investigator.tool_read_lines(text, 10, 20)
     kb = KnowledgeBase(load_incidents())
@@ -123,12 +128,12 @@ def test_tools_are_safe_with_bad_input():
 
 def test_numbered_error_lines():
     text = "ok\nERROR one\nok\nERROR two"
-    assert investigator.numbered_error_lines(text, ["ERROR one", "ERROR two"]) == ["2: ERROR one", "4: ERROR two"]
+    assert investigator.numbered_error_lines(text, ["ERROR one", "ERROR two"]) == ["L2: ERROR one", "L4: ERROR two"]
 
 
 def test_repeated_tool_calls_are_not_rerun(monkeypatch):
     same = {"thought": "again", "action": "search_log", "args": {"pattern": "rollback"}}
-    final = {"thought": "ok", "action": "final", "args": {"category": "C", "cause": "c", "fix_hints": ["h"], "confidence": 0.5}}
+    final = {"thought": "ok", "action": "final", "args": {"category": "C", "cause": "c", "fix_hints": ["h"], "evidence": ["L4"], "certainty": "medium"}}
     scripted(monkeypatch, [same, same, final])
     diagnosis = Doctor().diagnose(UNKNOWN)
     assert diagnosis.agent_trace[1]["result"].startswith("You already ran this exact call in step 1")
@@ -141,8 +146,8 @@ def test_prompt_forbids_unsafe_fixes():
 
 
 def test_final_answer_without_fix_hints_is_rejected_once(monkeypatch):
-    empty = {"thought": "done", "action": "final", "args": {"category": "C", "cause": "c", "fix_hints": [], "confidence": 0.3}}
-    good = {"thought": "done", "action": "final", "args": {"category": "C", "cause": "c", "fix_hints": ["check X"], "confidence": 0.3}}
+    empty = {"thought": "done", "action": "final", "args": {"category": "C", "cause": "c", "fix_hints": [], "evidence": ["L4"], "certainty": "medium"}}
+    good = {"thought": "done", "action": "final", "args": {"category": "C", "cause": "c", "fix_hints": ["check X"], "evidence": ["L4"], "certainty": "medium"}}
     prompts = scripted(monkeypatch, [empty, good])
     diagnosis = Doctor().diagnose(UNKNOWN)
     assert diagnosis.source == "agent" and diagnosis.fix_hints == ["check X"]
@@ -153,4 +158,4 @@ def test_prompt_includes_context_around_first_error():
     text = "\n".join(f"line {n}" for n in range(1, 30)).replace("line 15", "Error: state lock")
     state = {"text": text, "errors": ["Error: state lock"], "similar": [], "agent_trace": []}
     prompt = investigator.build_agent_prompt(state)
-    assert "7: line 7" in prompt and "23: line 23" in prompt and "Write everything" in prompt
+    assert "L7: line 7" in prompt and "L23: line 23" in prompt and "Write everything" in prompt

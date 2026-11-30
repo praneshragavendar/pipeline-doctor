@@ -84,15 +84,16 @@ class _Folder:
             return []
 
 
-class _GitRevision:
-    """Reads files as they are in one git commit (never the working tree)."""
+class GitRevision:
+    """Reads files as they are in one git commit (never the working tree). Also used for repo tools."""
 
-    def __init__(self, folder: str, revision: str):
+    def __init__(self, folder: str, revision: str, max_bytes: int = MAX_FILE_BYTES):
         if not Path(folder).is_dir():
             raise ContextError(f"context folder {folder} does not exist")
         if not revision or revision.startswith("-"):
             raise ContextError(f"'{revision}' is not a valid git revision")
         self.cwd = folder
+        self.max_bytes = max_bytes
         self.label = folder.rstrip("/\\") or folder
         top = Path(self._git("rev-parse", "--show-toplevel").decode().strip()).resolve()
         try:
@@ -105,16 +106,26 @@ class _GitRevision:
         except ContextError:
             raise ContextError(f"git revision '{revision}' was not found") from None
 
-    def _git(self, *args: str) -> bytes:
+    def _git(self, *args: str, limit: Optional[int] = None) -> bytes:
+        """Run a read-only git command. With `limit`, stop reading after that many bytes."""
+        # --literal-pathspecs: '*', '?' and '[' in folder names are plain characters, not wildcards.
+        command = ["git", "--literal-pathspecs", "-C", self.cwd, *args]
         try:
-            # --literal-pathspecs: '*', '?' and '[' in folder names are plain characters, not wildcards.
-            done = subprocess.run(["git", "--literal-pathspecs", "-C", self.cwd, *args],
-                                  capture_output=True, timeout=GIT_TIMEOUT, check=False)
+            if limit is None:
+                done = subprocess.run(command, capture_output=True, timeout=GIT_TIMEOUT, check=False)
+                code, out, err = done.returncode, done.stdout, done.stderr
+            else:
+                with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                    out = proc.stdout.read(limit + 1)
+                    if len(out) > limit:
+                        proc.kill()
+                        return out[:limit]
+                    code, err = proc.wait(timeout=GIT_TIMEOUT), b""
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ContextError(f"git {args[0]} failed: {exc}") from exc
-        if done.returncode != 0:
-            raise ContextError(f"git {args[0]} failed: {done.stderr.decode(errors='replace').strip()[:200]}")
-        return done.stdout
+        if code != 0:
+            raise ContextError(f"git {args[0]} failed: {err.decode(errors='replace').strip()[:200]}")
+        return out
 
     def read(self, rel: str) -> Optional[bytes]:
         listing = self._git("ls-tree", "-z", "--full-tree", self.revision, "--", self.prefix + rel)
@@ -125,8 +136,8 @@ class _GitRevision:
             raise ContextError(f"{rel} is a symlink in git; symlinks are not followed")
         if kind != b"blob":
             raise ContextError(f"{rel} is not a regular file")
-        if int(self._git("cat-file", "-s", sha.decode())) > MAX_FILE_BYTES:
-            raise ContextError(f"{rel} is too large (over {MAX_FILE_BYTES} bytes)")
+        if int(self._git("cat-file", "-s", sha.decode())) > self.max_bytes:
+            raise ContextError(f"{rel} is too large (over {self.max_bytes} bytes)")
         return self._git("cat-file", "blob", sha.decode())
 
     def names(self, subdir: str) -> List[str]:
@@ -264,7 +275,7 @@ def load_context(folders: List[str], revision: Optional[str] = None, service: Op
     layers = []
     for n, folder in enumerate(folders, start=1):
         try:
-            source = _GitRevision(folder, revision) if revision else _Folder(folder)
+            source = GitRevision(folder, revision) if revision else _Folder(folder)
         except ContextError as exc:
             ctx.notes.append(f"context layer {n}: {exc}")
             failure = failure or f"context folder {folder} could not be read"
@@ -314,7 +325,7 @@ def lint_context(folder: str, revision: Optional[str] = None, today: Optional[da
     """Validate a context folder: policy schema, file safety, secrets and review dates."""
     today = today or date.today()
     try:
-        source = _GitRevision(folder, revision) if revision else _Folder(folder)
+        source = GitRevision(folder, revision) if revision else _Folder(folder)
     except ContextError as exc:
         return [LintIssue(folder, "-", "error", str(exc), "pass the folder that holds policy.yaml / CONTEXT.md")]
     issues: List[LintIssue] = []

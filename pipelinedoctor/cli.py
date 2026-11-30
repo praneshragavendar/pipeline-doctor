@@ -27,6 +27,7 @@ from pipelinedoctor import __version__
 from pipelinedoctor.agents import Doctor
 from pipelinedoctor.context import TeamContext, lint_context, load_context
 from pipelinedoctor.policy import TeamPolicy
+from pipelinedoctor.repo import RepoError, RepoSnapshot
 from pipelinedoctor.log_reader import LogReadError
 from pipelinedoctor.linter import lint_incidents, lint_rules
 from pipelinedoctor.report import SCHEMA_VERSION as JSON_SCHEMA_VERSION
@@ -51,6 +52,23 @@ def add_context_options(parser: argparse.ArgumentParser) -> None:
                              "tree, so a pull request cannot change its own policy.")
     parser.add_argument("--service", help="Service scope to apply from the policy (explicit, never guessed).")
     parser.add_argument("--environment", help="Environment scope to apply from the policy.")
+    parser.add_argument("--repo", metavar="DIR",
+                        help="Git repository the AI agent may read (files, commit diff, CI config) at --commit. "
+                             "Default: $PIPELINEDOCTOR_REPO; none = no repository tools.")
+    parser.add_argument("--commit", metavar="REV", help="Commit to investigate (default HEAD, or $PIPELINEDOCTOR_COMMIT).")
+    parser.add_argument("--base", metavar="REV", help="Compare the commit with this one instead of its parent.")
+
+
+def repo_from_args(args: argparse.Namespace) -> Optional[RepoSnapshot]:
+    folder = args.repo or os.environ.get("PIPELINEDOCTOR_REPO")
+    if not folder:
+        return None
+    try:
+        return RepoSnapshot(folder, commit=args.commit or os.environ.get("PIPELINEDOCTOR_COMMIT") or "HEAD",
+                            base=args.base or os.environ.get("PIPELINEDOCTOR_BASE") or None)
+    except RepoError as exc:
+        print(f"warning: repository tools are off: {exc}", file=sys.stderr)
+        return None
 
 
 def context_from_args(args: argparse.Namespace) -> TeamContext:
@@ -133,7 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run_analyze(args: argparse.Namespace) -> int:
-    doctor = Doctor(rules_file=args.rules, kb_file=args.kb, context=context_from_args(args))
+    doctor = Doctor(rules_file=args.rules, kb_file=args.kb, context=context_from_args(args), repo=repo_from_args(args))
     diagnoses = []
     for log in args.logs:
         try:
@@ -184,7 +202,7 @@ def run_run(args: argparse.Namespace) -> int:
               "e.g. pipelinedoctor run --shell -- \"make build && make test\"", file=sys.stderr)
         return EXIT_INPUT_ERROR
     context = context_from_args(args)
-    doctor = Doctor(rules_file=args.rules, kb_file=args.kb, context=context)
+    doctor = Doctor(rules_file=args.rules, kb_file=args.kb, context=context, repo=repo_from_args(args))
     policy = RetryPolicy(enabled=args.allow_retry, max_retries=max(0, args.max_retries),
                          backoff=max(0.0, args.backoff), max_elapsed=max(0.0, args.max_retry_time))
     # Machine formats keep stdout for the report only; progress and command output go to stderr.

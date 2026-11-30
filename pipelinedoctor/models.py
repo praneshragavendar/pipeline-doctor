@@ -54,7 +54,7 @@ class Diagnosis:
     cause: str
     fix_hints: List[str]
     evidence: List[str]
-    confidence: float
+    certainty: str  # "high", "medium", "low" or "none": a label from the evidence, not a probability
     source: str  # "rules", "agent", "llm" or "none"
     similar_incidents: List[dict] = field(default_factory=list)
     other_matches: List[str] = field(default_factory=list)
@@ -63,6 +63,10 @@ class Diagnosis:
     evidence_lines: List[int] = field(default_factory=list)  # line numbers of the evidence, when known
     notes: List[str] = field(default_factory=list)  # caveats: competing matches, truncated input
     context: List[dict] = field(default_factory=list)  # team context/policy files used: path, scope, revision, sha256
+    alternatives: List[str] = field(default_factory=list)  # other possible causes (AI diagnoses)
+    missing_evidence: List[str] = field(default_factory=list)  # what would confirm or rule out the cause
+    evidence_refs: List[dict] = field(default_factory=list)  # cited evidence: id, source, lines, sha256
+    investigation: dict = field(default_factory=dict)  # outcome, counts, duration, deadline
 
     def to_dict(self) -> dict:
         return asdict(self)

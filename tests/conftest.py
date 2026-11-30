@@ -14,3 +14,9 @@ def no_policy_env_names():
     from pipelinedoctor import redact
     yield
     redact.set_policy_env_names(())
+
+
+@pytest.fixture(autouse=True)
+def private_state_store(tmp_path, monkeypatch):
+    # `run` records state by default; keep every test's store out of the repository and apart.
+    monkeypatch.setenv("PIPELINEDOCTOR_STATE_DB", str(tmp_path / "test-state.db"))

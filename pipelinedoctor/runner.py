@@ -14,6 +14,10 @@ Safety contract:
   at the moment of retrying, not only when the command line is parsed.
 - Timeouts, signals, start errors and Ctrl-C are never retried.
 - Every attempt keeps its own log file inside a unique run directory.
+- With a state store (lifecycle.py), each run has a durable record. A duplicate of a finished
+  run is not run again, a run another worker holds is not started (exit code 75), and a retry is
+  written down before it starts. A crash that leaves a non-repeatable command in an unknown state
+  stops as needs_reconciliation (exit code 75). The store never changes the command's exit code.
 """
 
 import os
@@ -30,6 +34,7 @@ from typing import Callable, List, Optional, TextIO
 
 from pipelinedoctor import redact
 from pipelinedoctor.agents import Doctor
+from pipelinedoctor.lifecycle import NoLedger
 from pipelinedoctor.models import Diagnosis
 from pipelinedoctor.policy import GENERIC, TeamPolicy
 
@@ -38,6 +43,7 @@ EXIT_TIMEOUT = 124
 EXIT_CANNOT_EXECUTE = 126
 EXIT_NOT_FOUND = 127
 EXIT_INTERRUPTED = 130
+EXIT_BLOCKED = 75  # not run: another worker holds it, or a crash needs a person to reconcile (EX_TEMPFAIL)
 
 
 @dataclass
@@ -77,9 +83,15 @@ class RunResult:
     run_dir: str = ""
     attempts: List[Attempt] = field(default_factory=list)
     diagnosis: Optional[Diagnosis] = None
+    run_key: Optional[str] = None
+    state: Optional[str] = None  # final lifecycle state in the store (None without a store)
+    exit_override: Optional[int] = None  # recorded or blocked result when the command was not run
+    logs_deleted: bool = False
 
     @property
     def exit_code(self) -> int:
+        if self.exit_override is not None:
+            return self.exit_override
         return self.attempts[-1].exit_code if self.attempts else 1
 
     @property
@@ -207,10 +219,50 @@ def run_with_healing(
     rand: Callable[[], float] = random.random,
     team_policy: Optional[TeamPolicy] = None,
     step: Optional[str] = None,
+    ledger=None,
 ) -> RunResult:
     policy = policy or RetryPolicy()
     team = team_policy or GENERIC
-    result = RunResult(command=display_command(command, shell), run_dir=str(run_dir))
+    ledger = ledger or NoLedger()
+    result = RunResult(command=display_command(command, shell), run_dir=str(run_dir), run_key=ledger.run_key)
+
+    def say(message: str) -> None:
+        out.write(f"[pipelinedoctor] {message}\n")
+        out.flush()
+
+    opening = ledger.open(repeatable=team.retry_refusal(step, policy.enabled) is None)
+    if opening.message:
+        say(opening.message)
+    try:
+        if opening.action == "run":
+            _attempts(command, doctor, run_dir, policy, team, step, ledger, result, use_llm, shell, timeout,
+                      out, say, sleep, clock, rand)
+        else:
+            result.exit_override = opening.exit_code if opening.action == "finished" else EXIT_BLOCKED
+    finally:
+        result.state = ledger.state
+        if not team.retain_raw_logs:
+            result.logs_deleted = _delete_logs(result, run_dir)
+        ledger.close()
+    return result
+
+
+def _delete_logs(result: RunResult, run_dir: Path) -> bool:
+    """Policy retention.retain_raw_logs: false. Only this run's attempt logs, only inside its folder."""
+    root = run_dir.resolve()
+    for attempt in result.attempts:
+        path = Path(attempt.log_file)
+        if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(root):
+            path.unlink()
+    try:
+        run_dir.rmdir()
+    except OSError:
+        pass
+    return bool(result.attempts)
+
+
+def _attempts(command, doctor, run_dir, policy, team, step, ledger, result, use_llm, shell, timeout,
+              out, say, sleep, clock, rand) -> None:
     rules = {rule.id: rule for rule in doctor.rules}
     max_attempts = 1 + (max(0, policy.max_retries) if policy.enabled else 0)
     if team.max_attempts is not None:
@@ -219,57 +271,61 @@ def run_with_healing(
         policy = replace(policy, max_elapsed=min(policy.max_elapsed, team.max_retry_seconds))
     started = clock()
 
-    def say(message: str) -> None:
-        out.write(f"[pipelinedoctor] {message}\n")
-        out.flush()
-
     for number in range(1, max_attempts + 1):
         log_path = run_dir / f"attempt-{number}.log"
         say(f"attempt {number}: {result.command}")
+        ledger.attempt_started(number, str(log_path))
         outcome = run_once(command, log_path, shell=shell, timeout=timeout, out=out)
+        ledger.attempt_finished(number, outcome.exit_code, outcome.status)
         attempt = Attempt(number, outcome.exit_code, "stopped", outcome.detail,
                           command_status=outcome.status, log_file=str(log_path))
         result.attempts.append(attempt)
 
         if outcome.status == "succeeded":
             attempt.outcome = "succeeded"
-            return result
+            return
         if outcome.status == "interrupted":
             attempt.detail = "stopped with Ctrl-C; not retried"
             say(attempt.detail)
-            return result
+            return
 
         # Diagnose. A failure here must never change the command's exit code.
         try:
             diagnosis = doctor.diagnose(str(log_path), use_llm=use_llm)
         except KeyboardInterrupt:
+            ledger.cancel()
             attempt.detail = "diagnosis stopped with Ctrl-C"
             say(attempt.detail)
-            return result
+            return
         except Exception as exc:  # report it, keep the original result
+            ledger.diagnosed("error")
             attempt.diagnostic_error = redact.redact(f"{type(exc).__name__}: {exc}")
             attempt.detail = "diagnosis failed; the command's exit code is unchanged"
             say(f"{attempt.detail} ({attempt.diagnostic_error})")
-            return result
+            return
+        ledger.diagnosed(diagnosis.status)
         result.diagnosis = diagnosis
         attempt.diagnosis = _summary(diagnosis)
         attempt.rule_id = diagnosis.rule_id
 
         retry, detail, wait = _decide(diagnosis, rules, policy, outcome, number, max_attempts,
                                       clock() - started, rand, team, step)
+        if retry and not ledger.retry_intent(number, result.command):
+            retry, detail = False, f"{detail.split(';')[0]}; not retried, because the retry could not be recorded first"
         attempt.detail = detail
         say(detail)
         if not retry:
-            return result
+            ledger.gave_up()
+            return
         attempt.outcome = "retried"
         try:
             sleep(wait)
         except KeyboardInterrupt:
+            ledger.cancel()
             attempt.outcome = "stopped"
             attempt.detail = "stopped with Ctrl-C while waiting to retry"
             say(attempt.detail)
-            return result
-    return result
+            return
 
 
 def _decide(diagnosis: Diagnosis, rules: dict, policy: RetryPolicy, outcome: CommandOutcome,

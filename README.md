@@ -183,7 +183,19 @@ pipelinedoctor run --shell -- "make build && make test"       # shell mode: the 
 
 **The exit code is always the build's.** If the command fails, `run` exits with its exit code even when the diagnosis itself crashes (that error is reported separately). Each attempt is stopped after `--timeout` seconds (default 3600) together with any child processes, and reported with exit code 124. A command that cannot start gives 127.
 
-**Every attempt keeps its own log** in a new folder per run, `.pipelinedoctor/runs/<timestamp>-<id>/attempt-N.log` (or `--log-dir`), so a recovered run still has the log of the failure and parallel runs never overwrite each other. Add `.pipelinedoctor/runs/` to your `.gitignore`.
+**Every attempt keeps its own log** in a new folder per run, `.pipelinedoctor/runs/<timestamp>-<id>/attempt-N.log` (or `--log-dir`), so a recovered run still has the log of the failure and parallel runs never overwrite each other. Add `.pipelinedoctor/runs/` and `.pipelinedoctor/state.db` to your `.gitignore`.
+
+**Every run is recorded** in a small local SQLite file, `.pipelinedoctor/state.db` (`--state-db`; `--no-state` turns it off). It holds metadata only: the run's identity, state, exit codes and log paths. It never holds log text or secrets. Add it to your `.gitignore`.
+
+- **Duplicates don't run twice.** Give a stable `--operation-id` (in GitHub Actions the repository, run ID, job and `--step` are used automatically). Repeating a finished run returns its recorded exit code without running the command. If another worker is still running it, `run` exits with code **75** and does nothing.
+- **Retries are written down first.** Before a retry starts, its intent is saved; afterwards, its result. If the store can't be written, there is no retry.
+- **Crashes stop rather than guess.** If an earlier worker crashed before the command started, the run goes ahead. If it crashed while the command (or a retry) may have been running, nobody knows what it already did: a step declared repeatable is run again, anything else is marked `needs_reconciliation` and `run` exits with **75** until a person checks. A retry that was only planned is not replayed.
+- **Leases and fencing.** A worker holds a lease on its run, and every write checks a fencing token, so a worker whose lease was taken over can't change the record. A lease expiring is not treated as proof that a command didn't run. There's no exactly-once promise for arbitrary commands.
+- **The store never changes the build's exit code.** If it can't be opened, the run still happens (just unrecorded), unless you asked for duplicate protection with `--operation-id`; then `run` exits with 75 rather than risk running twice.
+- **Retention.** With a team policy, `retention.attempt_log_days` deletes attempt logs and records of finished runs older than that (only files PipelineDoctor recorded, only inside the runs folder), and `retention.retain_raw_logs: false` deletes this run's attempt logs once it is diagnosed.
+- **Diagnosis cache.** `analyze --state-db FILE` reuses a finished diagnosis when nothing that could change it changed (log content, rules, knowledge base, team context and policy, repository commit, harness version, model). Timeouts and provider failures are never cached, and retry decisions are never reused.
+
+Lifecycle states: `received → executing → completed`, or `executing → investigating → diagnosed / unknown / error → action_pending → executing → verifying → completed`, plus `failed`, `cancelled` and `needs_reconciliation`. `run --format json` shows `run_key` and `state`.
 
 **JSON output** (`analyze` and `run`) includes `"schema_version": 2`. `analyze` prints one object for one log and a list for several logs.
 
@@ -249,6 +261,8 @@ docker run --rm -v "$PWD/sample_logs:/logs" pipelinedoctor analyze /logs/docker_
 | Pipeline step name (`run`) | `--step` | `PIPELINEDOCTOR_STEP` | none |
 | Repository for the agent's repo tools | `--repo` / `--commit` / `--base` | `PIPELINEDOCTOR_REPO` / `PIPELINEDOCTOR_COMMIT` / `PIPELINEDOCTOR_BASE` | none / `HEAD` / the commit's parent |
 | Deadline for one AI investigation (seconds) | – | `PIPELINEDOCTOR_AGENT_TIMEOUT` | 900 |
+| State store (`run`; cache for `analyze`) | `--state-db` / `--no-state` | `PIPELINEDOCTOR_STATE_DB` | `.pipelinedoctor/state.db` for `run`; none for `analyze` |
+| Operation ID (`run`) | `--operation-id` | – | GitHub run/job/step in Actions, otherwise a new ID each time |
 
 ### Adding a rule
 
@@ -284,6 +298,8 @@ pipelinedoctor/
   context.py        team context: trusted folders or git revision, safe reads, provenance
   policy.py         team policy schema v1: validation, layering, refusals
   repo.py           read-only repository view at one commit (repo tools)
+  store.py          local SQLite state store: runs, attempts, operations, cache, retention
+  lifecycle.py      run ledger: duplicates, crash recovery, retry intents
   log_reader.py     robust log reading and error-line extraction
   rules_engine.py   YAML rule loading, validation and matching
   knowledge.py      TF-IDF retrieval over past incidents

@@ -143,7 +143,19 @@ export PIPELINEDOCTOR_LLM=ollama              # Windows PowerShell: $env:PIPELIN
 pipelinedoctor analyze sample_logs/terraform_state_lock.log
 ```
 
-Or use Claude instead: `export ANTHROPIC_API_KEY=your-key`. With no LLM at all, unknown logs still get the most similar past fixes and next steps.
+Or use Claude instead: `export PIPELINEDOCTOR_LLM=anthropic` plus `export ANTHROPIC_API_KEY=your-key`. An API key on its own does nothing: logs are only sent to an external service when you choose it explicitly. With no LLM at all, unknown logs still get the most similar past fixes and next steps.
+
+### Finding the real error
+
+When a log matches several rules, a transient error (e.g. a `503` that was retried) that is followed later by a different error is treated as recovered: the later error wins and the report notes the earlier match. Evidence lines come with their line numbers (`evidence_lines` in JSON). Very large logs are cut to their last 20 MB and very long lines to 4000 characters; the report says when that happened. The AI agent's log search is plain-text only, so a model-written pattern can't freeze the tool.
+
+### Secrets and privacy
+
+Every log is redacted **right after it is read**, so rule evidence, incident search, AI prompts, agent tools, reports and job summaries only see the masked text. It masks common formats: private keys, credentials in URLs (`https://user:[REDACTED]@host`), `Authorization` headers, AWS/GitHub/GitLab/Slack tokens, `sk-...` API keys, JWTs and `password=`/`token=`/`api_key=`-style values. Add your own with `PIPELINEDOCTOR_REDACT_ENV=DB_PASSWORD,DEPLOY_TOKEN` (the values of those variables are masked). Command lines shown in `run` reports and job summaries are masked the same way. If redaction fails, the log is not analysed at all.
+
+Limits: redaction catches common patterns, not every possible secret. The raw build output is still printed to your console and kept in the local attempt logs (`.pipelinedoctor/runs/`, keep it out of git). External AI is off unless `PIPELINEDOCTOR_LLM=anthropic` is set; the local Ollama model never sends logs anywhere.
+
+> **Changed in this version:** `ANTHROPIC_API_KEY` alone no longer enables the Claude investigator; also set `PIPELINEDOCTOR_LLM=anthropic`.
 
 ### Running a build through PipelineDoctor
 
@@ -178,11 +190,12 @@ docker run --rm -v "$PWD/sample_logs:/logs" pipelinedoctor analyze /logs/docker_
 |---|---|---|---|
 | Rules file | `--rules` | `PIPELINEDOCTOR_RULES` | bundled `pipelinedoctor/data/rules.yaml` |
 | Knowledge base | `--kb` | `PIPELINEDOCTOR_KB` | bundled `pipelinedoctor/data/past_incidents.yaml` |
-| LLM provider | – | `PIPELINEDOCTOR_LLM` (`ollama`, `anthropic`, `off`) | `anthropic` if a key is set, otherwise off |
+| LLM provider | – | `PIPELINEDOCTOR_LLM` (`ollama`, `anthropic`, `off`) | off (must be chosen explicitly) |
 | Ollama model / host | – | `PIPELINEDOCTOR_OLLAMA_MODEL` / `OLLAMA_HOST` | `qwen2.5:3b` / `http://localhost:11434` |
 | Anthropic key / model | – | `ANTHROPIC_API_KEY` / `PIPELINEDOCTOR_MODEL` | not set / `claude-haiku-5-5` |
 | LLM timeout (seconds) | – | `PIPELINEDOCTOR_LLM_TIMEOUT` | 300 for Ollama, 60 for Anthropic |
-| Disable LLM | `--no-llm` | – | off |
+| Disable LLM | `--no-llm` (always wins) | – | off |
+| Extra values to redact | – | `PIPELINEDOCTOR_REDACT_ENV` (comma-separated env var names) | none |
 | Allow retries (`run`) | `--allow-retry` | – | off |
 | Retries / backoff / retry time limit (`run`) | `--max-retries` / `--backoff` / `--max-retry-time` | – | 2 / 5 s / 600 s |
 | Attempt timeout (`run`) | `--timeout` (0 = none) | – | 3600 s |

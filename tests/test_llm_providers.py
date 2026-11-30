@@ -36,6 +36,8 @@ def capture(monkeypatch, payload):
 def test_provider_selection(monkeypatch):
     assert llm.provider() is None and llm.describe() == "none"
     monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    assert llm.provider() is None  # a key alone is not consent to send logs out
+    monkeypatch.setenv("PIPELINEDOCTOR_LLM", "anthropic")
     assert llm.provider() == "anthropic"
     monkeypatch.setenv("PIPELINEDOCTOR_LLM", "ollama")
     assert llm.provider() == "ollama"
@@ -57,6 +59,7 @@ def test_ollama_request_is_local_and_forces_json(monkeypatch):
 
 def test_anthropic_request_uses_key(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "secret")
+    monkeypatch.setenv("PIPELINEDOCTOR_LLM", "anthropic")
     seen = capture(monkeypatch, {"content": [{"type": "text", "text": "hi"}]})
     assert llm.chat("hello") == "hi"
     assert seen["url"] == llm.ANTHROPIC_URL

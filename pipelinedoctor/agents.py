@@ -12,15 +12,16 @@ The investigator is the agentic part: an LLM that chooses its own next step (sea
 read lines, search past incidents) in a loop until it can give a diagnosis.
 """
 
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from pipelinedoctor import investigator, llm
+from pipelinedoctor import investigator, llm, redact
 from pipelinedoctor.knowledge import KnowledgeBase, load_incidents
-from pipelinedoctor.log_reader import error_lines, read_log, tail
+from pipelinedoctor.log_reader import error_lines, load_log, tail
 from pipelinedoctor.models import Diagnosis, Rule, RuleMatch
-from pipelinedoctor.rules_engine import load_rules, match_rules
+from pipelinedoctor.rules_engine import RulesError, load_rules, match_rules
 
 MAX_BAD_REPLIES = 2
 
@@ -31,6 +32,7 @@ class DoctorState(TypedDict, total=False):
     log_file: str
     use_llm: bool
     text: str
+    notes: List[str]
     errors: List[str]
     matches: List[RuleMatch]
     similar: List[Any]
@@ -48,10 +50,10 @@ def build_graph(rules: List[Rule], kb: KnowledgeBase):
     """Wire the agents together and return a compiled LangGraph app."""
 
     def analyzer(state: DoctorState) -> DoctorState:
-        # Agent 1: read the log and pick out the lines that look like errors.
-        text = read_log(state["log_file"])
-        errors = error_lines(text) or tail(text, 15)
-        return {"text": text, "errors": errors}
+        # Agent 1: read the log (bounded and with secrets masked) and pick out error-like lines.
+        log = load_log(state["log_file"])
+        errors = error_lines(log.text) or tail(log.text, 15)
+        return {"text": log.text, "notes": log.notes, "errors": errors}
 
     def rule_matcher(state: DoctorState) -> DoctorState:
         # Agent 2: check the log against known failure patterns.
@@ -77,6 +79,11 @@ def build_graph(rules: List[Rule], kb: KnowledgeBase):
         # Agent 4a: build the diagnosis from the best matching rule.
         best = state["matches"][0]
         confidence = 0.9 if len(best.evidence) > 1 else 0.8
+        notes = list(state.get("notes", []))
+        for m in state["matches"][1:]:
+            if m.superseded:
+                notes.append(f"{m.rule.id} also matched earlier (line {m.last_line}), but a later error "
+                             f"(line {best.last_line}) shows the build got past it; not treated as the cause.")
         diagnosis = Diagnosis(
             log_file=state["log_file"],
             status="diagnosed",
@@ -86,6 +93,8 @@ def build_graph(rules: List[Rule], kb: KnowledgeBase):
             cause=best.rule.cause,
             fix_hints=list(best.rule.fix_hints),
             evidence=best.evidence,
+            evidence_lines=list(best.evidence_lines),
+            notes=notes,
             confidence=confidence,
             source="rules",
             similar_incidents=_incident_summaries(state["similar"]),
@@ -174,6 +183,7 @@ def build_graph(rules: List[Rule], kb: KnowledgeBase):
                 similar_incidents=similar,
                 llm=llm.describe(),
                 agent_trace=trace,
+                notes=list(state.get("notes", [])),
             )
         else:
             hints = [f"Similar past fix ({s['id']}): {s['fix']}" for s in similar]
@@ -198,6 +208,7 @@ def build_graph(rules: List[Rule], kb: KnowledgeBase):
                 source="none",
                 similar_incidents=similar,
                 agent_trace=trace,
+                notes=list(state.get("notes", [])),
             )
         return {"diagnosis": diagnosis}
 
@@ -250,7 +261,15 @@ class Doctor:
 
     def __init__(self, rules_file: Optional[str] = None, kb_file: Optional[str] = None):
         self.rules = load_rules(rules_file)
-        self.kb = KnowledgeBase(load_incidents(kb_file))
+        # Incident text can also end up in prompts and reports, so it is masked too.
+        try:
+            incidents = [replace(i, symptoms=redact.redact(i.symptoms), root_cause=redact.redact(i.root_cause),
+                                 fix=redact.redact(i.fix)) for i in load_incidents(kb_file)]
+        except RulesError:
+            raise
+        except Exception as exc:  # fail closed: never use unredacted incident text
+            raise RulesError(f"Could not redact secrets in the knowledge base ({exc}).") from exc
+        self.kb = KnowledgeBase(incidents)
         self.app = build_graph(self.rules, self.kb)
 
     def diagnose(self, log_file: str, use_llm: bool = True) -> Diagnosis:

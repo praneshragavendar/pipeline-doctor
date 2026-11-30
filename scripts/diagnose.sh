@@ -5,7 +5,7 @@
 #   PIPELINEDOCTOR_FORMAT   text | json | markdown | junit   (default: text)
 #   PIPELINEDOCTOR_PYTHON   python interpreter to use         (default: python3)
 #   PIPELINEDOCTOR_RULES    custom rules file
-#   ANTHROPIC_API_KEY       enables the LLM fallback
+#   PIPELINEDOCTOR_LLM      ollama (local) or anthropic (also needs ANTHROPIC_API_KEY)
 set -euo pipefail
 
 if [[ $# -eq 0 ]]; then

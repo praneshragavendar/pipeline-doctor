@@ -75,6 +75,7 @@ def test_unknown_log_falls_back_to_one_shot_llm_when_agent_replies_are_bad(monke
     from pipelinedoctor import llm
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("PIPELINEDOCTOR_LLM", "anthropic")
     # The agent loop gets unusable replies twice, so the workflow asks the LLM once directly.
     monkeypatch.setattr(llm, "chat", lambda prompt, timeout=None: "not json at all")
     fake = {"category": "Deployment", "cause": "sync-assets failed", "fix_hints": ["check asset store"], "confidence": 0.6}
@@ -89,6 +90,7 @@ def test_llm_failure_degrades_gracefully(monkeypatch):
     from pipelinedoctor import llm
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("PIPELINEDOCTOR_LLM", "anthropic")
 
     def boom(prompt, timeout=None):
         raise llm.LLMUnavailable("network down")

@@ -1,8 +1,16 @@
 """Reading a build log and pulling out the lines that matter."""
 
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List
+
+from pipelinedoctor import redact
+
+# Very large logs are cut to their last MAX_LOG_BYTES (failures are usually near the end),
+# and very long lines are shortened, so scanning stays fast and memory stays bounded.
+MAX_LOG_BYTES = 20 * 1024 * 1024
+MAX_LINE_CHARS = 4000
 
 # Words that usually appear on lines describing a failure.
 ERROR_HINTS = re.compile(
@@ -19,8 +27,35 @@ class LogReadError(Exception):
     """Raised when the log file cannot be read."""
 
 
-def read_log(path: str) -> str:
-    """Read a log file as text, whatever OS or encoding it came from."""
+@dataclass
+class LogData:
+    text: str  # already redacted
+    notes: List[str] = field(default_factory=list)  # what was cut, so reports can say so
+
+
+def load_log(path: str) -> LogData:
+    """Read, bound and redact a log. Every diagnosis starts here.
+
+    If redaction fails, nothing is returned (fail closed): an unredacted log must never reach
+    an LLM prompt or a report.
+    """
+    notes: List[str] = []
+    text = read_log(path, notes)
+    lines = text.split("\n")
+    long_lines = sum(len(line) > MAX_LINE_CHARS for line in lines)
+    if long_lines:
+        lines = [line[:MAX_LINE_CHARS] for line in lines]
+        notes.append(f"{long_lines} very long line(s) were shortened to {MAX_LINE_CHARS} characters.")
+        text = "\n".join(lines)
+    try:
+        text = redact.redact(text)
+    except Exception as exc:
+        raise LogReadError(f"Could not redact secrets in '{path}' ({exc}); not analysing it.") from exc
+    return LogData(text, notes)
+
+
+def read_log(path: str, notes: List[str] = None) -> str:
+    """Read a log file as text, whatever OS or encoding it came from (not redacted)."""
     log_path = Path(path)
     if not log_path.is_file():
         raise LogReadError(
@@ -28,7 +63,18 @@ def read_log(path: str) -> str:
             "Fix hint: check the path, or pass the file with --log <path>."
         )
     try:
-        raw = log_path.read_bytes()
+        size = log_path.stat().st_size
+        with open(log_path, "rb") as f:
+            if size > MAX_LOG_BYTES:
+                start = size - MAX_LOG_BYTES
+                f.seek(start + (start % 2))  # stay on an even byte for UTF-16 logs
+                raw = f.read()
+                raw = raw[raw.find(b"\n") + 1:] or raw  # drop the partial first line
+                if notes is not None:
+                    notes.append(f"Log was truncated: only the last {MAX_LOG_BYTES // (1024 * 1024) or 1} MB "
+                                 f"of {size:,} bytes were analysed.")
+            else:
+                raw = f.read()
     except OSError as exc:
         raise LogReadError(f"Could not read '{path}': {exc}") from exc
 

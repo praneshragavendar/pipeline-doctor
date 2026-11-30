@@ -64,7 +64,9 @@ def to_text(diagnosis: Diagnosis) -> str:
     lines += [f"  {n}. {hint}" for n, hint in enumerate(diagnosis.fix_hints, start=1)]
     if diagnosis.evidence:
         lines += ["", "Evidence from the log:"]
-        lines += [f"  > {line[:150]}" for line in diagnosis.evidence]
+        numbers = diagnosis.evidence_lines if len(diagnosis.evidence_lines) == len(diagnosis.evidence) else []
+        lines += [f"  > {f'L{n}: ' if numbers else ''}{line[:150]}"
+                  for n, line in zip(numbers or [0] * len(diagnosis.evidence), diagnosis.evidence)]
     if diagnosis.similar_incidents:
         lines += ["", "Similar past incidents:"]
         lines += [
@@ -76,6 +78,8 @@ def to_text(diagnosis: Diagnosis) -> str:
         lines += [f"  {_step_line(step)}" for step in diagnosis.agent_trace]
     if diagnosis.other_matches:
         lines += ["", f"Also matched: {', '.join(diagnosis.other_matches)}"]
+    if diagnosis.notes:
+        lines += ["", "Notes:"] + [f"  - {note}" for note in diagnosis.notes]
     return "\n".join(lines)
 
 
@@ -98,7 +102,8 @@ def to_markdown(diagnosis: Diagnosis) -> str:
         f"| **Source:** {diagnosis.source}\n\n"
         f"**Likely cause:** {diagnosis.cause}\n\n"
         f"**How to fix:**\n{hints}\n{trace}\n"
-        f"<details><summary>Evidence</summary>\n\n{fence}\n{evidence}\n{fence}\n</details>\n"
+        + ("".join(f"> {_cell(n, 300)}\n" for n in diagnosis.notes) + "\n" if diagnosis.notes else "")
+        + f"<details><summary>Evidence</summary>\n\n{fence}\n{evidence}\n{fence}\n</details>\n"
     )
 
 
@@ -124,6 +129,7 @@ def to_junit_xml(diagnoses: List[Diagnosis]) -> str:
             + [f"  {n}. {h}" for n, h in enumerate(d.fix_hints, start=1)]
             + ["Evidence:"] + [f"  > {line}" for line in d.evidence]
             + (["Agent investigation:"] + [f"  {_step_line(t)}" for t in d.agent_trace] if d.agent_trace else [])
+            + (["Notes:"] + [f"  - {n}" for n in d.notes] if d.notes else [])
         ))
     ET.indent(suite)
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(suite, encoding="unicode")

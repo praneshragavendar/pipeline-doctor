@@ -20,8 +20,9 @@ Tracks backlog items from `AGENTS.md`. An item is done only with evidence (tests
 
 ## Checks for PR5
 
-- `python -m pytest -q`: 325 passed (Linux, Python 3.13)
+- `python -m pytest -q`: 328 passed (Linux, Python 3.13), also with GitHub Actions variables set
 - `pipelinedoctor lint --strict`, `compileall`, `git diff --check`: clean
+- Fixed after the first CI run: in GitHub Actions every `run` in a job got the same identity, so a second, different command would have been skipped as a duplicate. The automatic identity now needs `--step` and includes the command (`test_two_commands_in_one_github_job_both_run`)
 - Tests use a private state store each (`PIPELINEDOCTOR_STATE_DB` set in `tests/conftest.py`), so nothing is written into the repository
 
 ## Checks for PR4

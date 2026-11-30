@@ -141,7 +141,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--step", help="Name of this pipeline step (e.g. build). A team policy only allows retries "
                                     "for steps it lists. Default: $PIPELINEDOCTOR_STEP.")
     run.add_argument("--operation-id", help="Stable ID for this operation. A repeat with the same ID is never "
-                                            "run twice (GitHub Actions run/job IDs are used automatically).")
+                                            "run twice (in GitHub Actions, run/job/--step and the command are "
+                                            "used automatically when --step is given).")
     run.add_argument("--state-db", metavar="FILE", help="State store file (default: .pipelinedoctor/state.db, "
                                                          "or $PIPELINEDOCTOR_STATE_DB).")
     run.add_argument("--no-state", action="store_true", help="Don't record this run in the state store.")
@@ -231,7 +232,7 @@ def run_run(args: argparse.Namespace) -> int:
     timeout = args.timeout if args.timeout > 0 else None
     ledger = None
     if not args.no_state:
-        ident = run_identity(args.operation_id, step)
+        ident = run_identity(args.operation_id, step, command=" ".join(command))
         db = args.state_db or os.environ.get("PIPELINEDOCTOR_STATE_DB") or str(Path(".pipelinedoctor") / "state.db")
         try:
             store = Store(db)

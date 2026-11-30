@@ -129,14 +129,20 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def run_identity(operation_id: Optional[str], step: Optional[str], env=os.environ) -> RunIdentity:
-    """Who this run is: a caller-given operation ID, the GitHub Actions run/job, or a new UUID."""
+def run_identity(operation_id: Optional[str], step: Optional[str], env=os.environ,
+                 command: str = "") -> RunIdentity:
+    """Who this run is: a caller-given operation ID, the GitHub Actions run/job/step, or a new UUID.
+
+    The GitHub identity is only used with an explicit --step, and it includes the command, so two
+    different `pipelinedoctor run` calls in one job are never mistaken for duplicates.
+    """
     if operation_id:
         ident = {"namespace": "cli", "operation_id": operation_id, "step": step or ""}
         stable = True
-    elif env.get("GITHUB_ACTIONS") == "true" and env.get("GITHUB_RUN_ID"):
+    elif step and env.get("GITHUB_ACTIONS") == "true" and env.get("GITHUB_RUN_ID"):
         ident = {"namespace": "ci", "provider": "github", "repo": env.get("GITHUB_REPOSITORY", ""),
-                 "run": env.get("GITHUB_RUN_ID", ""), "job": env.get("GITHUB_JOB", ""), "step": step or ""}
+                 "run": env.get("GITHUB_RUN_ID", ""), "job": env.get("GITHUB_JOB", ""), "step": step,
+                 "command": hashlib.sha256(command.encode()).hexdigest()}
         stable = True
     else:
         ident = {"namespace": "local", "uuid": uuid.uuid4().hex, "step": step or ""}

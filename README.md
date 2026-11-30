@@ -187,7 +187,7 @@ pipelinedoctor run --shell -- "make build && make test"       # shell mode: the 
 
 **Every run is recorded** in a small local SQLite file, `.pipelinedoctor/state.db` (`--state-db`; `--no-state` turns it off). It holds metadata only: the run's identity, state, exit codes and log paths. It never holds log text or secrets. Add it to your `.gitignore`.
 
-- **Duplicates don't run twice.** Give a stable `--operation-id` (in GitHub Actions the repository, run ID, job and `--step` are used automatically). Repeating a finished run returns its recorded exit code without running the command. If another worker is still running it, `run` exits with code **75** and does nothing.
+- **Duplicates don't run twice.** Give a stable `--operation-id`. In GitHub Actions, if you pass `--step`, the repository, run ID, job, step and command are used automatically; without `--step` every call is treated as new, so two different `pipelinedoctor run` lines in one job never block each other. Repeating a finished run returns its recorded exit code without running the command. If another worker is still running it, `run` exits with code **75** and does nothing.
 - **Retries are written down first.** Before a retry starts, its intent is saved; afterwards, its result. If the store can't be written, there is no retry.
 - **Crashes stop rather than guess.** If an earlier worker crashed before the command started, the run goes ahead. If it crashed while the command (or a retry) may have been running, nobody knows what it already did: a step declared repeatable is run again, anything else is marked `needs_reconciliation` and `run` exits with **75** until a person checks. A retry that was only planned is not replayed.
 - **Leases and fencing.** A worker holds a lease on its run, and every write checks a fencing token, so a worker whose lease was taken over can't change the record. A lease expiring is not treated as proof that a command didn't run. There's no exactly-once promise for arbitrary commands.
@@ -262,7 +262,7 @@ docker run --rm -v "$PWD/sample_logs:/logs" pipelinedoctor analyze /logs/docker_
 | Repository for the agent's repo tools | `--repo` / `--commit` / `--base` | `PIPELINEDOCTOR_REPO` / `PIPELINEDOCTOR_COMMIT` / `PIPELINEDOCTOR_BASE` | none / `HEAD` / the commit's parent |
 | Deadline for one AI investigation (seconds) | – | `PIPELINEDOCTOR_AGENT_TIMEOUT` | 900 |
 | State store (`run`; cache for `analyze`) | `--state-db` / `--no-state` | `PIPELINEDOCTOR_STATE_DB` | `.pipelinedoctor/state.db` for `run`; none for `analyze` |
-| Operation ID (`run`) | `--operation-id` | – | GitHub run/job/step in Actions, otherwise a new ID each time |
+| Operation ID (`run`) | `--operation-id` | – | in GitHub Actions with `--step`: run/job/step/command; otherwise a new ID each time |
 
 ### Adding a rule
 

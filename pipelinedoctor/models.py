@@ -62,6 +62,7 @@ class Diagnosis:
     agent_trace: List[dict] = field(default_factory=list)  # the investigator's steps
     evidence_lines: List[int] = field(default_factory=list)  # line numbers of the evidence, when known
     notes: List[str] = field(default_factory=list)  # caveats: competing matches, truncated input
+    context: List[dict] = field(default_factory=list)  # team context/policy files used: path, scope, revision, sha256
 
     def to_dict(self) -> dict:
         return asdict(self)

@@ -3,7 +3,7 @@
 ## Scope and maintenance
 Repository: example/order-service
 Owner: platform engineering
-Last reviewed: YYYY-MM-DD
+Last reviewed: 2026-11-30
 Applies to: staging; specify production separately.
 
 ## Architecture and dependencies

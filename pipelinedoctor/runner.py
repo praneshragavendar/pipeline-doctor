@@ -9,6 +9,9 @@ Safety contract:
 - Nothing is retried by default. A retry needs BOTH a rule marked `retryable: true` that matched
   the log AND the caller declaring the command repeatable with `--allow-retry`. A matching rule on
   its own is not enough, and a model's diagnosis never triggers a retry.
+- With a team policy (policy.yaml), the policy must also allow retries for this exact step
+  (`--step`), and its attempt and time limits cap the command-line ones. This is checked here,
+  at the moment of retrying, not only when the command line is parsed.
 - Timeouts, signals, start errors and Ctrl-C are never retried.
 - Every attempt keeps its own log file inside a unique run directory.
 """
@@ -21,13 +24,14 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, List, Optional, TextIO
 
 from pipelinedoctor import redact
 from pipelinedoctor.agents import Doctor
 from pipelinedoctor.models import Diagnosis
+from pipelinedoctor.policy import GENERIC, TeamPolicy
 
 # Exit codes for failures that happen around the command, following common shell conventions.
 EXIT_TIMEOUT = 124
@@ -201,11 +205,18 @@ def run_with_healing(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     rand: Callable[[], float] = random.random,
+    team_policy: Optional[TeamPolicy] = None,
+    step: Optional[str] = None,
 ) -> RunResult:
     policy = policy or RetryPolicy()
+    team = team_policy or GENERIC
     result = RunResult(command=display_command(command, shell), run_dir=str(run_dir))
     rules = {rule.id: rule for rule in doctor.rules}
     max_attempts = 1 + (max(0, policy.max_retries) if policy.enabled else 0)
+    if team.max_attempts is not None:
+        max_attempts = min(max_attempts, team.max_attempts)
+    if team.max_retry_seconds is not None:
+        policy = replace(policy, max_elapsed=min(policy.max_elapsed, team.max_retry_seconds))
     started = clock()
 
     def say(message: str) -> None:
@@ -245,7 +256,7 @@ def run_with_healing(
         attempt.rule_id = diagnosis.rule_id
 
         retry, detail, wait = _decide(diagnosis, rules, policy, outcome, number, max_attempts,
-                                      clock() - started, rand)
+                                      clock() - started, rand, team, step)
         attempt.detail = detail
         say(detail)
         if not retry:
@@ -262,7 +273,8 @@ def run_with_healing(
 
 
 def _decide(diagnosis: Diagnosis, rules: dict, policy: RetryPolicy, outcome: CommandOutcome,
-            number: int, max_attempts: int, elapsed: float, rand: Callable[[], float]):
+            number: int, max_attempts: int, elapsed: float, rand: Callable[[], float],
+            team: TeamPolicy = GENERIC, step: Optional[str] = None):
     """Return (retry?, reason, seconds to wait). Every 'no' explains why."""
     rule = rules.get(diagnosis.rule_id) if diagnosis.source == "rules" else None
     if outcome.status != "failed":
@@ -272,9 +284,9 @@ def _decide(diagnosis: Diagnosis, rules: dict, policy: RetryPolicy, outcome: Com
             return False, (f"{diagnosis.rule_id or diagnosis.category} is not safe to retry; "
                            "needs a human (see the fix hints)"), 0.0
         return False, "unknown failure; not retried", 0.0
-    if not policy.enabled:
-        return False, (f"{rule.id} looks transient, but retries are off for this command; "
-                       "pass --allow-retry only if it is safe to run more than once"), 0.0
+    refusal = team.retry_refusal(step, declared_repeatable=policy.enabled)
+    if refusal:
+        return False, f"{rule.id} looks transient, but {refusal}", 0.0
     if number >= max_attempts:
         return False, f"{rule.id} is transient but it failed {number} times; giving up", 0.0
     wait = policy.backoff * (2 ** (number - 1))

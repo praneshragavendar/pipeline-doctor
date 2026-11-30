@@ -10,7 +10,6 @@ build) are decided by deterministic rules, never by a model guess.
 """
 
 import json
-import re
 from typing import Any, Dict, List, Tuple
 
 from pipelinedoctor import llm
@@ -26,7 +25,7 @@ AGENT_PROMPT = """You are PipelineDoctor's investigator agent. A CI/CD build fai
 failure rule matched, so you must investigate the log yourself, then give a diagnosis.
 
 Tools (call exactly one per reply):
-- search_log       args {{"pattern": "text or regex"}}  -> matching log lines with line numbers (case-insensitive)
+- search_log       args {{"pattern": "exact text"}}     -> log lines containing that text, with line numbers (case-insensitive)
 - read_lines       args {{"start": N, "end": M}}         -> log lines N..M (at most {max_read} lines)
 - search_incidents args {{"query": "some words"}}        -> similar past incidents and how they were fixed
 - final            args {{"category": "...", "cause": "one or two plain-English sentences",
@@ -143,11 +142,10 @@ def _clip(text: str) -> str:
 def tool_search_log(text: str, pattern: str, limit: int = 10) -> str:
     if not pattern:
         return "error: 'pattern' is required"
-    try:
-        rx = re.compile(pattern, re.IGNORECASE)
-    except re.error:
-        rx = re.compile(re.escape(pattern), re.IGNORECASE)
-    hits = [f"{n}: {line.strip()[:200]}" for n, line in enumerate(text.splitlines(), start=1) if rx.search(line)]
+    # Plain-text search, never a regex: a model-written pattern can't freeze the tool.
+    needle = str(pattern).lower()
+    hits = [f"{n}: {line.strip()[:200]}" for n, line in enumerate(text.splitlines(), start=1)
+            if needle in line.lower()]
     if not hits:
         return f"no lines match '{pattern}'"
     more = f"\n({len(hits) - limit} more matches not shown)" if len(hits) > limit else ""

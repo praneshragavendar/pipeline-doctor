@@ -64,16 +64,24 @@ def load_rules(path: Optional[str] = None) -> List[Rule]:
 
 
 def match_rules(text: str, rules: List[Rule], max_evidence: int = 3) -> List[RuleMatch]:
-    """Return every rule that matches the log, best match first."""
+    """Return every rule that matches the log, best match first.
+
+    A transient (retryable) error that is followed later in the log by a different, non-transient
+    error is marked `superseded` and ranked last: the build got past it, so it is not the cause.
+    """
     lines = text.splitlines()
     matches = []
     for rule in rules:
         compiled = [re.compile(p, re.IGNORECASE) for p in rule.patterns]
-        evidence = []
-        for line in lines:
-            if any(rx.search(line) for rx in compiled):
-                evidence.append(line.strip())
-        if evidence:
-            score = rule.priority + SEVERITY_WEIGHT.get(rule.severity, 1) + min(len(evidence), 5)
-            matches.append(RuleMatch(rule=rule, evidence=evidence[:max_evidence], score=score))
-    return sorted(matches, key=lambda m: m.score, reverse=True)
+        hits = [(n, line.strip()) for n, line in enumerate(lines, start=1)
+                if any(rx.search(line) for rx in compiled)]
+        if hits:
+            score = rule.priority + SEVERITY_WEIGHT.get(rule.severity, 1) + min(len(hits), 5)
+            # Show the LAST occurrences: they are closest to where the build actually stopped.
+            shown = hits[-max_evidence:]
+            matches.append(RuleMatch(rule=rule, evidence=[t for _, t in shown], score=score,
+                                     evidence_lines=[n for n, _ in shown], last_line=hits[-1][0]))
+    for m in matches:
+        if m.rule.retryable:
+            m.superseded = any(not o.rule.retryable and o.last_line > m.last_line for o in matches)
+    return sorted(matches, key=lambda m: (not m.superseded, m.score), reverse=True)

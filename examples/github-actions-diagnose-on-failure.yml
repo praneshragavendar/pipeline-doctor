@@ -23,5 +23,8 @@ jobs:
 
       - name: Build (self-healing)
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}  # optional: AI investigation of unknown failures
+          # Optional: AI investigation of unknown failures. Logs are redacted first, but they still
+          # leave the runner, so this must be switched on explicitly.
+          PIPELINEDOCTOR_LLM: anthropic
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: pipelinedoctor run --allow-retry --max-retries 2 --github-summary -- mvn -B package

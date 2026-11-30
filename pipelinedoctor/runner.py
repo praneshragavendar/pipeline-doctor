@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, List, Optional, TextIO
 
+from pipelinedoctor import redact
 from pipelinedoctor.agents import Doctor
 from pipelinedoctor.models import Diagnosis
 
@@ -87,9 +88,12 @@ class RunResult:
 
 
 def display_command(command: List[str], shell: bool) -> str:
+    """The command as shown in reports and summaries, with secrets in its arguments masked."""
     if shell:
-        return command[0]
-    return subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
+        text = command[0]
+    else:
+        text = subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
+    return redact.redact(text)
 
 
 def _kill_tree(process: subprocess.Popen) -> None:
@@ -232,7 +236,7 @@ def run_with_healing(
             say(attempt.detail)
             return result
         except Exception as exc:  # report it, keep the original result
-            attempt.diagnostic_error = f"{type(exc).__name__}: {exc}"
+            attempt.diagnostic_error = redact.redact(f"{type(exc).__name__}: {exc}")
             attempt.detail = "diagnosis failed; the command's exit code is unchanged"
             say(f"{attempt.detail} ({attempt.diagnostic_error})")
             return result

@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 from typing import List, Optional
 
+from pipelinedoctor import redact
 from pipelinedoctor.models import Incident
 
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
@@ -50,9 +51,8 @@ def provider() -> Optional[str]:
     chosen = os.environ.get("PIPELINEDOCTOR_LLM", "").strip().lower()
     if chosen in ("ollama", "anthropic"):
         return chosen
-    if chosen in ("none", "off"):
-        return None
-    return "anthropic" if os.environ.get("ANTHROPIC_API_KEY") else None
+    # Logs only go to an external service when explicitly chosen; an API key alone is not enough.
+    return None
 
 
 def is_configured() -> bool:
@@ -80,7 +80,7 @@ def _post_json(url: str, body: dict, headers: dict, timeout: int) -> dict:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-        raise LLMUnavailable(f"LLM request to {url} failed: {exc}") from exc
+        raise LLMUnavailable(redact.redact(f"LLM request to {url} failed: {exc}")) from exc
 
 
 def _chat_ollama(prompt: str, timeout: int) -> str:

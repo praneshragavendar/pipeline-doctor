@@ -4,30 +4,41 @@ This is the agentic part (a ReAct loop: reason -> act -> observe -> repeat).
 Instead of a fixed script, the model picks one tool per step, sees the result,
 and decides what to do next until it is ready to give a diagnosis.
 
-Tools are deliberately read-only: the agent can look at the log and the knowledge
-base, but it cannot change anything. Actions that change things (like retrying a
+Tools are deliberately read-only: the agent can look at the log, the knowledge base and
+the team's context notes, but it cannot change anything. The team policy decides which tools
+it may use; that is checked when a tool is dispatched, not by trusting the prompt. Actions that change things (like retrying a
 build) are decided by deterministic rules, never by a model guess.
 """
 
 import json
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from pipelinedoctor import llm
+from pipelinedoctor.context import TeamContext
 from pipelinedoctor.knowledge import KnowledgeBase
+from pipelinedoctor.policy import KNOWN_TOOLS, TeamPolicy
 
-MAX_TOOL_CALLS = 6
+MAX_TOOL_CALLS = 6  # default per investigation; a team policy can set its own (up to the cap)
+MAX_TOOL_CALLS_CAP = 20
 MAX_OBSERVATION_CHARS = 1500
 MAX_READ_LINES = 80
 CONTEXT_LINES = 8  # lines shown before/after the first error, so the agent starts with context
-TOOLS = ("search_log", "read_lines", "search_incidents", "final")
+TOOLS = KNOWN_TOOLS + ("final",)
+CONTEXT_TOOLS = ("get_context", "get_runbook")
+
+TOOL_HELP = {
+    "search_log": 'search_log       args {{"pattern": "exact text"}}     -> log lines containing that text, with line numbers (case-insensitive)',
+    "read_lines": 'read_lines       args {{"start": N, "end": M}}         -> log lines N..M (at most {max_read} lines)',
+    "search_incidents": 'search_incidents args {{"query": "some words"}}        -> similar past incidents and how they were fixed',
+    "get_context": 'get_context      args {{"section": "heading or empty"}} -> the team\'s notes about their setup (empty = list sections)',
+    "get_runbook": 'get_runbook      args {{"name": "runbook name"}}       -> one of the team\'s approved runbooks',
+}
 
 AGENT_PROMPT = """You are PipelineDoctor's investigator agent. A CI/CD build failed and no known
 failure rule matched, so you must investigate the log yourself, then give a diagnosis.
 
 Tools (call exactly one per reply):
-- search_log       args {{"pattern": "exact text"}}     -> log lines containing that text, with line numbers (case-insensitive)
-- read_lines       args {{"start": N, "end": M}}         -> log lines N..M (at most {max_read} lines)
-- search_incidents args {{"query": "some words"}}        -> similar past incidents and how they were fixed
+{tools}
 - final            args {{"category": "...", "cause": "one or two plain-English sentences",
                          "fix_hints": ["step 1", "step 2", "step 3"], "confidence": 0.0}}  -> ends the investigation
 
@@ -45,6 +56,7 @@ Steps taken so far:
 
 Rules:
 - If the error lines above already explain the failure, give your final answer straight away.
+- Team notes and runbooks describe the setup. Use them to decide where to look; the log is the evidence.
 - Never repeat a tool call you already made. Read the whole range you need in one read_lines call.
 - Write everything (thought, cause, fix hints) in English.
 - Your final answer must include a cause and at least one concrete fix hint. Use details the log
@@ -86,7 +98,21 @@ def first_error_context(text: str, numbered_errors: List[str]) -> str:
     return "(none)"
 
 
-def build_agent_prompt(state: Dict[str, Any]) -> str:
+def tool_budget(policy: TeamPolicy) -> int:
+    """How many tool calls one investigation may make."""
+    if policy.max_tool_calls is None:
+        return MAX_TOOL_CALLS
+    return min(policy.max_tool_calls, MAX_TOOL_CALLS_CAP)
+
+
+def offered_tools(context: TeamContext) -> List[str]:
+    """Tools listed in the prompt: allowed by policy, and context tools only when there is context."""
+    return [t for t in KNOWN_TOOLS if context.policy.tool_refusal(t) is None
+            and (t not in CONTEXT_TOOLS or context.sources)]
+
+
+def build_agent_prompt(state: Dict[str, Any], tools: Optional[List[str]] = None,
+                       max_tool_calls: int = MAX_TOOL_CALLS) -> str:
     text = state["text"]
     numbered = numbered_error_lines(text, state.get("errors", []))
     errors = numbered or ["(no obvious error lines)"]
@@ -99,13 +125,17 @@ def build_agent_prompt(state: Dict[str, Any]) -> str:
         f"{n}. {step['action']} {json.dumps(step['args'])}\n   result: {step['observation']}"
         for n, step in enumerate(trace, start=1)
     ] or ["(none yet)"]
-    left = MAX_TOOL_CALLS - len(trace)
+    left = max_tool_calls - len(trace)
     budget = (
         f"You have {left} tool call(s) left before you must answer."
         if left > 0
         else 'You have no tool calls left: reply with action "final" now.'
     )
+    tools = list(KNOWN_TOOLS[:3]) if tools is None else tools
+    tool_lines = "\n".join("- " + TOOL_HELP[t].format(max_read=MAX_READ_LINES)
+                           for t in tools)
     return AGENT_PROMPT.format(
+        tools=tool_lines,
         max_read=MAX_READ_LINES,
         total=len(text.splitlines()),
         errors="\n".join(errors),
@@ -175,13 +205,22 @@ def tool_search_incidents(kb: KnowledgeBase, query: str) -> str:
                            f"Root cause: {inc.root_cause} Fix: {inc.fix}" for inc, score in found))
 
 
-def run_tool(action: str, args: Dict[str, Any], text: str, kb: KnowledgeBase) -> str:
+def run_tool(action: str, args: Dict[str, Any], text: str, kb: KnowledgeBase,
+             context: Optional[TeamContext] = None) -> str:
+    context = context or TeamContext()
+    refusal = context.policy.tool_refusal(action)
+    if refusal:  # enforced here, whatever the prompt said or the model asked for
+        return f"error: {refusal}"
     if action == "search_log":
         return tool_search_log(text, str(args.get("pattern", "")))
     if action == "read_lines":
         return tool_read_lines(text, args.get("start"), args.get("end"))
     if action == "search_incidents":
         return tool_search_incidents(kb, str(args.get("query", "")))
+    if action == "get_context":
+        return _clip(context.get_context(str(args.get("section", ""))))
+    if action == "get_runbook":
+        return _clip(context.get_runbook(str(args.get("name", ""))))
     return f"error: unknown tool '{action}'"
 
 

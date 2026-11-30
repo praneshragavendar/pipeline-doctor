@@ -177,6 +177,37 @@ pipelinedoctor run --shell -- "make build && make test"       # shell mode: the 
 
 > **Changed in this version:** `run` no longer retries unless `--allow-retry` is given, and `--log FILE` was replaced by `--log-dir DIR`. Add `--allow-retry` to keep the old behaviour for commands that are safe to repeat.
 
+### Team context and policy
+
+Optionally, a team can give PipelineDoctor notes about their setup and rules for what it may do, in a `.pipelinedoctor/` folder ([example](engineering-skills/examples/.pipelinedoctor)):
+
+```
+.pipelinedoctor/
+  CONTEXT.md              architecture, build steps, who to escalate to (with a "Last reviewed: YYYY-MM-DD" line)
+  policy.yaml             what PipelineDoctor may do (schema v1, below)
+  runbooks/<name>.md      approved runbooks the AI agent can read
+  services/<name>.md      notes for one service (used with --service)
+  environments/<name>.md  notes for one environment (used with --environment)
+```
+
+```bash
+pipelinedoctor lint --strict --context .pipelinedoctor                         # validate it
+pipelinedoctor analyze build.log --context .pipelinedoctor --environment staging
+# In a pull request job, read the policy from main so the PR cannot change its own rules:
+pipelinedoctor run --context .pipelinedoctor --context-revision origin/main \
+    --environment staging --step build --allow-retry -- mvn -B package
+```
+
+- **Only from a folder you name.** Nothing is picked up automatically. Without `--context` (or `PIPELINEDOCTOR_CONTEXT`), PipelineDoctor works exactly as before. Pass `--context` more than once for layers, outermost first (e.g. an org folder, then the repo's).
+- **The policy decides, not the model.** `policy.yaml` sets the agent's budgets (`max_duration_seconds`, `max_tool_calls`, `max_llm_calls`), which tools it may use, whether logs may go to an external AI (`allow_external_llm`), and when `run` may retry (`retry.enabled`, `allowed_steps`, `denied_steps`, `max_attempts`, `max_elapsed_seconds`). These are checked before every model call, every tool call and every retry, and each refusal says why. The policy text never goes into a prompt.
+- **Later layers can only tighten.** The first policy file grants permissions explicitly. Later folders and the `--service` / `--environment` scopes can only remove them: deny wins, allow lists intersect, budgets take the minimum. If the policy defines scopes, you must pick one explicitly, or retries and external AI are switched off.
+- **Retries under a policy** need all three: the policy allows the step (`--step build`), a `retryable` rule matched, and `--allow-retry`.
+- **Fails closed.** If a named folder is missing, or `policy.yaml` is invalid, a symlink or unreadable, retries and external AI are switched off. Diagnosis still runs, and the build's exit code is unchanged.
+- **Safe reads.** Symlinks, paths outside the folder, binary files and files over 20 KB are refused. Context text is redacted (`redaction.env_vars` adds variables whose values are masked). Every file used is listed in the report with its path, scope, git revision and sha256.
+- **Context is not proof.** The agent reads it through `get_context` / `get_runbook` to decide where to look; the log is the evidence.
+
+`retention` settings are validated and recorded, but old run folders are not cleaned up yet (planned with the run-lifecycle work).
+
 ### Docker
 
 ```bash
@@ -200,6 +231,10 @@ docker run --rm -v "$PWD/sample_logs:/logs" pipelinedoctor analyze /logs/docker_
 | Retries / backoff / retry time limit (`run`) | `--max-retries` / `--backoff` / `--max-retry-time` | – | 2 / 5 s / 600 s |
 | Attempt timeout (`run`) | `--timeout` (0 = none) | – | 3600 s |
 | Attempt logs (`run`) | `--log-dir` | – | new `.pipelinedoctor/runs/<id>/` |
+| Team context folders | `--context` (repeatable) | `PIPELINEDOCTOR_CONTEXT` (path-separator list) | none (generic mode) |
+| Read context from a git revision | `--context-revision` | `PIPELINEDOCTOR_CONTEXT_REVISION` | working tree |
+| Service / environment scope | `--service` / `--environment` | `PIPELINEDOCTOR_SERVICE` / `PIPELINEDOCTOR_ENVIRONMENT` | none |
+| Pipeline step name (`run`) | `--step` | `PIPELINEDOCTOR_STEP` | none |
 
 ### Adding a rule
 
@@ -232,6 +267,8 @@ pipelinedoctor/
   agents.py         LangGraph workflow (analyzer -> matcher -> retriever -> advisor/agent -> reporter)
   investigator.py   the AI agent: prompt, action parsing and read-only tools
   runner.py         self-healing `run` command (retry transient failures with backoff)
+  context.py        team context: trusted folders or git revision, safe reads, provenance
+  policy.py         team policy schema v1: validation, layering, refusals
   log_reader.py     robust log reading and error-line extraction
   rules_engine.py   YAML rule loading, validation and matching
   knowledge.py      TF-IDF retrieval over past incidents
@@ -250,7 +287,8 @@ Jenkinsfile         Jenkins pipeline: lint -> test -> smoke test -> JUnit result
 
 - **Rules before AI.** Known failures are answered deterministically, instantly and for free. The LLM is only used for genuinely new patterns, and its confidence is capped at 80% so it never outranks a rule match.
 - **Agent tools are read-only; actions are rule-driven.** The investigator can search and read, but cannot change anything. Retrying needs a `retryable: true` rule **and** an explicit `--allow-retry` from the user, never a model guess, so a hallucination can't trigger an action.
-- **Bounded agent loop.** At most 6 tool calls, then the agent must answer; two unusable replies fall back to a single direct question. Ollama's JSON mode keeps small local models on the expected format.
+- **Policy outside the model.** Team rules are parsed by plain code and enforced where actions happen (tool dispatch, model calls, retries). The model only sees which tools it may call, so a prompt injection in a log can't grant itself permissions.
+- **Bounded agent loop.** At most 6 tool calls (or the team policy's limit), then the agent must answer; two unusable replies fall back to a single direct question. Ollama's JSON mode keeps small local models on the expected format.
 - **Validate AI output.** The LLM must return JSON; the reply is parsed, type-checked and clipped. A malformed or failed reply degrades to "unknown" instead of crashing the pipeline.
 - **No vector database.** With tens of incidents, TF-IDF in plain Python is fast enough and keeps the tool dependency-light. Swapping in embeddings + a vector store (e.g. ChromaDB) is a contained change in `knowledge.py`.
 - **Helpful errors.** Every failure message includes a fix hint (missing file, bad YAML, invalid regex).

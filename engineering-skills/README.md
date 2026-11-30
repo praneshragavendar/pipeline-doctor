@@ -1,6 +1,6 @@
 # Engineering skills
 
-This self-contained bundle contains five PipelineDoctor-specific skills and eleven standalone engineering workflow skills. No external skill repository is required. These are coding-agent skills, not runtime investigator instructions. Example `.pipelinedoctor/` files are proposed runtime inputs, not implemented features.
+This self-contained bundle contains five PipelineDoctor-specific skills and eleven standalone engineering workflow skills. No external skill repository is required. These are coding-agent skills, not runtime investigator instructions. Example `.pipelinedoctor/` files are templates for the supported runtime context and policy (schema v1); see the README section "Team context and policy".
 
 ## Install
 

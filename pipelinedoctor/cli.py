@@ -8,7 +8,9 @@ Examples:
     PIPELINEDOCTOR_LLM=ollama pipelinedoctor analyze build.log   # free local AI investigator
     pipelinedoctor run -- mvn -B package                          # diagnose a failed build (no retries)
     pipelinedoctor run --allow-retry -- mvn -B package            # also retry transient failures
+    pipelinedoctor run --context .pipelinedoctor --context-revision origin/main --step build --allow-retry -- make
     pipelinedoctor lint
+    pipelinedoctor lint --context .pipelinedoctor                 # validate team context and policy
     pipelinedoctor rules
 """
 
@@ -23,6 +25,8 @@ from typing import List, Optional
 
 from pipelinedoctor import __version__
 from pipelinedoctor.agents import Doctor
+from pipelinedoctor.context import TeamContext, lint_context, load_context
+from pipelinedoctor.policy import TeamPolicy
 from pipelinedoctor.log_reader import LogReadError
 from pipelinedoctor.linter import lint_incidents, lint_rules
 from pipelinedoctor.report import SCHEMA_VERSION as JSON_SCHEMA_VERSION
@@ -36,6 +40,35 @@ EXIT_OK = 0
 EXIT_UNKNOWN = 2
 EXIT_INPUT_ERROR = 3
 EXIT_LINT_FAILED = 4
+
+
+def add_context_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--context", action="append", metavar="DIR",
+                        help="Trusted team context folder (policy.yaml, CONTEXT.md, runbooks/). Repeat for layers, "
+                             "outermost first (e.g. org then repo). Default: $PIPELINEDOCTOR_CONTEXT; none = generic mode.")
+    parser.add_argument("--context-revision", metavar="REV",
+                        help="Read the context from this git revision (e.g. origin/main) instead of the working "
+                             "tree, so a pull request cannot change its own policy.")
+    parser.add_argument("--service", help="Service scope to apply from the policy (explicit, never guessed).")
+    parser.add_argument("--environment", help="Environment scope to apply from the policy.")
+
+
+def context_from_args(args: argparse.Namespace) -> TeamContext:
+    """Flags win over environment variables. No context configured = generic mode."""
+    env_folders = [f for f in os.environ.get("PIPELINEDOCTOR_CONTEXT", "").split(os.pathsep) if f]
+    try:
+        ctx = load_context(
+            args.context or env_folders,
+            revision=args.context_revision or os.environ.get("PIPELINEDOCTOR_CONTEXT_REVISION") or None,
+            service=args.service or os.environ.get("PIPELINEDOCTOR_SERVICE") or None,
+            environment=args.environment or os.environ.get("PIPELINEDOCTOR_ENVIRONMENT") or None,
+        )
+    except Exception as exc:  # never let context stop the build or its diagnosis: fail closed instead
+        ctx = TeamContext(policy=TeamPolicy.locked(f"team context could not be loaded ({type(exc).__name__}: {exc})"))
+        ctx.notes.extend(ctx.policy.notes)
+    for note in ctx.notes:
+        print(f"warning: {note}", file=sys.stderr)
+    return ctx
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -59,6 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     analyze.add_argument("--github-summary", action="store_true",
                          help="Also append the Markdown report to the GitHub Actions job summary.")
+    add_context_options(analyze)
 
     run = sub.add_parser(
         "run",
@@ -81,12 +115,17 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--kb", help="Custom knowledge base YAML.")
     run.add_argument("--no-llm", action="store_true", help="Never call the LLM.")
     run.add_argument("--github-summary", action="store_true", help="Append the run report to the GitHub job summary.")
+    run.add_argument("--step", help="Name of this pipeline step (e.g. build). A team policy only allows retries "
+                                    "for steps it lists. Default: $PIPELINEDOCTOR_STEP.")
+    add_context_options(run)
     run.add_argument("cmd", nargs=argparse.REMAINDER, help="The command to run, after '--'.")
 
     lint = sub.add_parser("lint", help="Validate rules and knowledge-base YAML files (use as a CI gate).")
     lint.add_argument("--rules", help=f"Rules file to lint (default: bundled {DEFAULT_RULES.name}).")
     lint.add_argument("--kb", help=f"Knowledge base file to lint (default: bundled {DEFAULT_KB.name}).")
     lint.add_argument("--strict", action="store_true", help="Treat warnings as errors.")
+    lint.add_argument("--context", action="append", metavar="DIR", help="Also validate this team context folder.")
+    lint.add_argument("--context-revision", metavar="REV", help="Validate the context as it is in this git revision.")
 
     rules = sub.add_parser("rules", help="List the failure patterns PipelineDoctor knows.")
     rules.add_argument("--rules", help="Custom rules YAML.")
@@ -94,7 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run_analyze(args: argparse.Namespace) -> int:
-    doctor = Doctor(rules_file=args.rules, kb_file=args.kb)
+    doctor = Doctor(rules_file=args.rules, kb_file=args.kb, context=context_from_args(args))
     diagnoses = []
     for log in args.logs:
         try:
@@ -144,7 +183,8 @@ def run_run(args: argparse.Namespace) -> int:
         print("error: with --shell, pass the whole command line as one quoted argument, "
               "e.g. pipelinedoctor run --shell -- \"make build && make test\"", file=sys.stderr)
         return EXIT_INPUT_ERROR
-    doctor = Doctor(rules_file=args.rules, kb_file=args.kb)
+    context = context_from_args(args)
+    doctor = Doctor(rules_file=args.rules, kb_file=args.kb, context=context)
     policy = RetryPolicy(enabled=args.allow_retry, max_retries=max(0, args.max_retries),
                          backoff=max(0.0, args.backoff), max_elapsed=max(0.0, args.max_retry_time))
     # Machine formats keep stdout for the report only; progress and command output go to stderr.
@@ -152,6 +192,7 @@ def run_run(args: argparse.Namespace) -> int:
     result = run_with_healing(
         command, doctor, Path(args.log_dir) if args.log_dir else new_run_dir(), policy=policy,
         use_llm=not args.no_llm, shell=args.shell, timeout=args.timeout if args.timeout > 0 else None, out=progress,
+        team_policy=context.policy, step=args.step or os.environ.get("PIPELINEDOCTOR_STEP") or None,
     )
     diagnosis_md = to_markdown(result.diagnosis) if result.diagnosis else ""
     report = run_summary_markdown(result, diagnosis_md)
@@ -184,11 +225,14 @@ def run_lint(args: argparse.Namespace) -> int:
     rules_file = args.rules or str(DEFAULT_RULES)
     kb_file = args.kb or str(DEFAULT_KB)
     issues = lint_rules(rules_file) + lint_incidents(kb_file)
+    for folder in args.context or []:
+        issues += lint_context(folder, revision=args.context_revision)
     for issue in issues:
         print(issue)
     errors = [i for i in issues if i.level == "error"]
     warnings = [i for i in issues if i.level == "warning"]
-    print(f"\nLint finished: {len(errors)} error(s), {len(warnings)} warning(s) in {rules_file}, {kb_file}")
+    checked = ", ".join([rules_file, kb_file] + (args.context or []))
+    print(f"\nLint finished: {len(errors)} error(s), {len(warnings)} warning(s) in {checked}")
     if errors or (args.strict and warnings):
         return EXIT_LINT_FAILED
     return EXIT_OK

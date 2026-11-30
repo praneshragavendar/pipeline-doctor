@@ -78,9 +78,16 @@ def to_text(diagnosis: Diagnosis) -> str:
         lines += [f"  {_step_line(step)}" for step in diagnosis.agent_trace]
     if diagnosis.other_matches:
         lines += ["", f"Also matched: {', '.join(diagnosis.other_matches)}"]
+    if diagnosis.context:
+        lines += ["", "Team context used:"] + [f"  - {_provenance(c)}" for c in diagnosis.context]
     if diagnosis.notes:
         lines += ["", "Notes:"] + [f"  - {note}" for note in diagnosis.notes]
     return "\n".join(lines)
+
+
+def _provenance(entry: dict) -> str:
+    rev = f" @ {entry['revision'][:12]}" if entry.get("revision") else ""
+    return f"{entry['kind']}: {entry['path']}{rev} ({entry['scope']}, sha256:{entry['sha256'][:12]})"
 
 
 def to_markdown(diagnosis: Diagnosis) -> str:
@@ -103,6 +110,8 @@ def to_markdown(diagnosis: Diagnosis) -> str:
         f"**Likely cause:** {diagnosis.cause}\n\n"
         f"**How to fix:**\n{hints}\n{trace}\n"
         + ("".join(f"> {_cell(n, 300)}\n" for n in diagnosis.notes) + "\n" if diagnosis.notes else "")
+        + ("**Team context used:** " + "; ".join(_cell(_provenance(c), 200) for c in diagnosis.context) + "\n\n"
+           if diagnosis.context else "")
         + f"<details><summary>Evidence</summary>\n\n{fence}\n{evidence}\n{fence}\n</details>\n"
     )
 

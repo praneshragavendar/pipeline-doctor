@@ -5,12 +5,13 @@ LLM prompts, agent tools, reports, job summaries) only ever sees the masked text
 
 This masks common credential formats; it cannot promise to catch every secret. Values of
 environment variables listed in PIPELINEDOCTOR_REDACT_ENV (comma-separated names) are masked too,
-e.g. PIPELINEDOCTOR_REDACT_ENV=DB_PASSWORD,DEPLOY_TOKEN.
+e.g. PIPELINEDOCTOR_REDACT_ENV=DB_PASSWORD,DEPLOY_TOKEN, and so are those listed in the team
+policy's redaction.env_vars.
 """
 
 import os
 import re
-from typing import List, Pattern, Tuple
+from typing import Iterable, List, Pattern, Tuple
 
 MASK = "[REDACTED]"
 
@@ -38,9 +39,18 @@ _PATTERNS: List[Tuple[Pattern, str]] = [
 
 _MIN_ENV_VALUE_LENGTH = 6  # don't mask short values like "1" or "true" everywhere
 
+# Extra env var names from the team policy (redaction.env_vars); set once the policy is loaded.
+_policy_env_names: Tuple[str, ...] = ()
+
+
+def set_policy_env_names(names: Iterable[str]) -> None:
+    global _policy_env_names
+    _policy_env_names = tuple(sorted(names))
+
 
 def _env_values() -> List[str]:
     names = [n.strip() for n in os.environ.get("PIPELINEDOCTOR_REDACT_ENV", "").split(",") if n.strip()]
+    names += list(_policy_env_names)
     values = [os.environ.get(name, "") for name in names]
     return sorted((v for v in values if len(v) >= _MIN_ENV_VALUE_LENGTH), key=len, reverse=True)
 

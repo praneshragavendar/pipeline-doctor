@@ -9,21 +9,31 @@ LangGraph decides which node runs next:
                                           \--(no match, no LLM)-----------------------------------/
 
 The investigator is the agentic part: an LLM that chooses its own next step (search the log,
-read lines, search past incidents) in a loop until it can give a diagnosis.
+read lines, search past incidents, read the team's notes) in a loop until it can give a diagnosis.
+
+The team policy (policy.py) is enforced here, outside the model: before every model call
+(external AI allowed? model-call and time budgets left?) and before every tool call (tool allowed?
+tool budget left?). A refused step is reported with the reason.
 """
 
+import time
 from dataclasses import replace
 from typing import Any, Dict, List, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
 from pipelinedoctor import investigator, llm, redact
+from pipelinedoctor.context import TeamContext
 from pipelinedoctor.knowledge import KnowledgeBase, load_incidents
 from pipelinedoctor.log_reader import error_lines, load_log, tail
 from pipelinedoctor.models import Diagnosis, Rule, RuleMatch
 from pipelinedoctor.rules_engine import RulesError, load_rules, match_rules
 
 MAX_BAD_REPLIES = 2
+
+
+def _now() -> float:
+    return time.monotonic()
 
 
 class DoctorState(TypedDict, total=False):
@@ -43,17 +53,41 @@ class DoctorState(TypedDict, total=False):
     agent_result: Optional[Dict[str, Any]]
     agent_status: str  # "running", "done", "bad_replies", "unavailable"
     bad_replies: int
+    llm_calls: int
+    started: float
     diagnosis: Diagnosis
 
 
-def build_graph(rules: List[Rule], kb: KnowledgeBase):
+def build_graph(rules: List[Rule], kb: KnowledgeBase, context: Optional[TeamContext] = None):
     """Wire the agents together and return a compiled LangGraph app."""
+    context = context or TeamContext()
+    policy = context.policy
+    tools = investigator.offered_tools(context)
+    max_tool_calls = investigator.tool_budget(policy)
+
+    def llm_refusal(state: DoctorState) -> Optional[str]:
+        # Checked before EVERY model call, so a budget or egress rule can't be skipped.
+        reason = policy.egress_refusal(llm.provider())
+        if reason:
+            return reason
+        if policy.max_llm_calls is not None and state.get("llm_calls", 0) >= policy.max_llm_calls:
+            return f"the team policy's model-call budget was used up (investigation.max_llm_calls: {policy.max_llm_calls})"
+        if policy.max_duration_seconds is not None and _now() - state["started"] >= policy.max_duration_seconds:
+            return ("the team policy's time budget ran out "
+                    f"(investigation.max_duration_seconds: {policy.max_duration_seconds:g})")
+        return None
+
+    def llm_timeout(state: DoctorState) -> Optional[int]:
+        if policy.max_duration_seconds is None:
+            return None
+        return max(1, int(policy.max_duration_seconds - (_now() - state["started"])))
 
     def analyzer(state: DoctorState) -> DoctorState:
         # Agent 1: read the log (bounded and with secrets masked) and pick out error-like lines.
+        started = _now()
         log = load_log(state["log_file"])
         errors = error_lines(log.text) or tail(log.text, 15)
-        return {"text": log.text, "notes": log.notes, "errors": errors}
+        return {"text": log.text, "notes": list(context.notes) + log.notes, "errors": errors, "started": started}
 
     def rule_matcher(state: DoctorState) -> DoctorState:
         # Agent 2: check the log against known failure patterns.
@@ -95,6 +129,7 @@ def build_graph(rules: List[Rule], kb: KnowledgeBase):
             evidence=best.evidence,
             evidence_lines=list(best.evidence_lines),
             notes=notes,
+            context=context.provenance(),
             confidence=confidence,
             source="rules",
             similar_incidents=_incident_summaries(state["similar"]),
@@ -106,13 +141,17 @@ def build_graph(rules: List[Rule], kb: KnowledgeBase):
         # Agent 4b: the LLM looks at what it knows so far and picks its next action.
         trace = state.get("agent_trace", [])
         bad = state.get("bad_replies", 0)
+        refusal = llm_refusal(state)
+        if refusal:
+            return {"agent_status": "unavailable", "llm_error": refusal, "pending": None}
+        calls = state.get("llm_calls", 0) + 1
         try:
-            reply = llm.chat(investigator.build_agent_prompt(state))
+            reply = llm.chat(investigator.build_agent_prompt(state, tools, max_tool_calls), timeout=llm_timeout(state))
         except llm.LLMUnavailable as exc:
-            return {"agent_status": "unavailable", "llm_error": str(exc), "pending": None}
+            return {"agent_status": "unavailable", "llm_error": str(exc), "pending": None, "llm_calls": calls}
         try:
             action, args, thought = investigator.parse_action(reply)
-            if action != "final" and len(trace) >= investigator.MAX_TOOL_CALLS:
+            if action != "final" and len(trace) >= max_tool_calls:
                 raise investigator.AgentError("no tool calls left; a final answer was required")
             if action == "final":
                 hints = args.get("fix_hints")
@@ -121,12 +160,14 @@ def build_graph(rules: List[Rule], kb: KnowledgeBase):
         except investigator.AgentError as exc:
             bad += 1
             status = "bad_replies" if bad >= MAX_BAD_REPLIES else "running"
-            return {"bad_replies": bad, "agent_status": status, "llm_error": f"agent reply rejected: {exc}", "pending": None}
+            return {"bad_replies": bad, "agent_status": status, "llm_error": f"agent reply rejected: {exc}",
+                    "pending": None, "llm_calls": calls}
         if action == "final":
             result = llm.normalize_diagnosis(args)
-            return {"agent_result": result, "agent_status": "done", "pending": None,
+            return {"agent_result": result, "agent_status": "done", "pending": None, "llm_calls": calls,
                     "agent_trace": trace + [{"thought": thought, "action": "final", "args": {}, "observation": "diagnosis given"}]}
-        return {"pending": {"action": action, "args": args, "thought": thought}, "agent_status": "running"}
+        return {"pending": {"action": action, "args": args, "thought": thought}, "agent_status": "running",
+                "llm_calls": calls}
 
     def tools_node(state: DoctorState) -> DoctorState:
         # Runs the tool the investigator asked for (read-only) and records what it saw.
@@ -138,7 +179,7 @@ def build_graph(rules: List[Rule], kb: KnowledgeBase):
             observation = (f"You already ran this exact call in step {repeat}; its result is above. "
                            "Use a different tool or give your final answer.")
         else:
-            observation = investigator.run_tool(call["action"], call["args"], state["text"], kb)
+            observation = investigator.run_tool(call["action"], call["args"], state["text"], kb, context)
         step = {"thought": call["thought"], "action": call["action"], "args": call["args"], "observation": observation}
         return {"agent_trace": state.get("agent_trace", []) + [step], "pending": None}
 
@@ -155,10 +196,16 @@ def build_graph(rules: List[Rule], kb: KnowledgeBase):
     def llm_advisor(state: DoctorState) -> DoctorState:
         # Fallback: ask the LLM once, grounded with similar incidents (generation step of RAG).
         incidents = [incident for incident, _ in state["similar"]]
+        refusal = llm_refusal(state)
+        if refusal:
+            return {"llm_result": None, "llm_error": refusal}
+        calls = state.get("llm_calls", 0) + 1
         try:
-            return {"llm_result": llm.diagnose(state["errors"], incidents), "llm_error": None}
+            deadline = llm_timeout(state)
+            result = llm.diagnose(state["errors"], incidents, **({"timeout": deadline} if deadline else {}))
+            return {"llm_result": result, "llm_error": None, "llm_calls": calls}
         except llm.LLMUnavailable as exc:
-            return {"llm_result": None, "llm_error": str(exc)}
+            return {"llm_result": None, "llm_error": str(exc), "llm_calls": calls}
 
     def reporter(state: DoctorState) -> DoctorState:
         # Agent 5: turn whatever we have into the final Diagnosis.
@@ -184,17 +231,19 @@ def build_graph(rules: List[Rule], kb: KnowledgeBase):
                 llm=llm.describe(),
                 agent_trace=trace,
                 notes=list(state.get("notes", [])),
+                context=context.provenance(),
             )
         else:
             hints = [f"Similar past fix ({s['id']}): {s['fix']}" for s in similar]
             hints.append("Read the first error line in the log; later errors are often side effects.")
             if not state.get("use_llm", True):
-                reason = "LLM disabled (--no-llm)"
+                hints.append("For an AI investigation, enable the LLM (LLM disabled (--no-llm)).")
             elif not llm.is_configured():
-                reason = "set PIPELINEDOCTOR_LLM=ollama for a free local model, or ANTHROPIC_API_KEY"
+                hints.append("For an AI investigation, enable the LLM (set PIPELINEDOCTOR_LLM=ollama for a free "
+                             "local model, or PIPELINEDOCTOR_LLM=anthropic with ANTHROPIC_API_KEY).")
             else:
                 reason = state.get("llm_error") or "the LLM gave no usable answer"
-            hints.append(f"For an AI investigation, enable the LLM ({reason}).")
+                hints.append(f"The AI investigation did not finish: {reason}.")
             diagnosis = Diagnosis(
                 log_file=state["log_file"],
                 status="unknown",
@@ -209,6 +258,7 @@ def build_graph(rules: List[Rule], kb: KnowledgeBase):
                 similar_incidents=similar,
                 agent_trace=trace,
                 notes=list(state.get("notes", [])),
+                context=context.provenance(),
             )
         return {"diagnosis": diagnosis}
 
@@ -259,7 +309,9 @@ def _incident_summaries(similar) -> List[dict]:
 class Doctor:
     """Convenience wrapper: load rules + knowledge base once, diagnose many logs."""
 
-    def __init__(self, rules_file: Optional[str] = None, kb_file: Optional[str] = None):
+    def __init__(self, rules_file: Optional[str] = None, kb_file: Optional[str] = None,
+                 context: Optional[TeamContext] = None):
+        self.context = context or TeamContext()
         self.rules = load_rules(rules_file)
         # Incident text can also end up in prompts and reports, so it is masked too.
         try:
@@ -270,7 +322,7 @@ class Doctor:
         except Exception as exc:  # fail closed: never use unredacted incident text
             raise RulesError(f"Could not redact secrets in the knowledge base ({exc}).") from exc
         self.kb = KnowledgeBase(incidents)
-        self.app = build_graph(self.rules, self.kb)
+        self.app = build_graph(self.rules, self.kb, self.context)
 
     def diagnose(self, log_file: str, use_llm: bool = True) -> Diagnosis:
         # recursion_limit bounds the agent loop even if something goes wrong (each step = 1 node).

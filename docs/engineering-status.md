@@ -10,7 +10,16 @@ Tracks backlog items from `AGENTS.md`. An item is done only with evidence (tests
 | A04 | Machine output contract, per-attempt logs, safe shell mode, safe reports | Done | `tests/test_runner.py`: `test_cli_json_stdout_is_only_json` (`json.loads` of full stdout), `test_recovered_run_keeps_the_first_attempt_log`, `test_each_run_gets_its_own_log_directory`, shell-mode tests; `tests/test_report_xml.py`: terminal colour codes in JUnit, Markdown fence break-out |
 | A05 | Evidence: line numbers, recovered transient errors don't win, bounded input, literal agent search | Done | `tests/test_evidence.py` (recovered 503 then compile error, run not retried, transient at the end, line numbers, clean log stays unknown, UTF-16, long lines, huge log keeps the end, catastrophic regex treated as text, JSON fields) |
 | A06 | Redaction boundary before prompts/reports/summaries; external AI opt-in; fail closed | Done | `tests/test_privacy.py` (no seeded secret in text/JSON/Markdown/JUnit or in the LLM prompt, env-var values, key alone ≠ opt-in, redaction failure stops analysis and never calls the LLM, secrets in the `run` command line are masked); all 8 sample logs give unchanged diagnoses with no false masking |
-| A07–A17 | Remaining backlog | Not started | – |
+| A07 | Optional team context: trusted folders (`--context`, layered) or a git revision (`--context-revision`); provenance (path, scope, revision, sha256); bounded, text-only, redacted; explicit service/environment selection; generic mode when absent; fail closed when unreadable | Done | `tests/test_context.py` (generic mode, missing files, missing folder fails closed, provenance and digest stability, secret masked + lint error, oversized, binary, stale review date, symlinked context/policy/runbook, runbook path traversal, section retrieval, service scope, conflicting layers keep both, agent reads context and report records it, PR working-tree change ignored with trusted revision, unknown revision, symlink committed in git, option-like revision, literal folder names, unreadable context never stops `run`) |
+| A08 | Policy schema v1 (investigation budgets/tools/egress, retry steps/repeatability/limits, `diagnose_only`, retention, redaction); one validator for lint and runtime; tighten-only layering; enforcement at tool dispatch, before each model call and at the retry decision, with reasons | Done | `tests/test_policy.py` (example policy valid, 13 malformed cases, child tightens, inheritance, first file grants only what it says, scopes tighten, scope can't grant, scope selection required, retry refusals with reasons, CLI retry allowed/denied/capped, malformed policy keeps exit code, disallowed tool refused at dispatch, tool/model/time budgets, external AI blocked while local works, policy text not in prompt, `lint --context`) |
+| A09–A17 | Remaining backlog | Not started | – |
+
+## Checks for PR3
+
+- `python -m pytest -q`: 204 passed (Linux, Python 3.13)
+- `pipelinedoctor lint --strict`: 0 errors, 0 warnings; `pipelinedoctor lint --strict --context engineering-skills/examples/.pipelinedoctor`: 0 errors, 0 warnings
+- `compileall`, `git diff --check`: clean
+- CLI smoke: example context without `--environment` turns retries off with a warning; `--environment staging` records policy + context sha256 in JSON; policy refuses `--allow-retry` with the reason; a missing `--context` folder keeps the command's exit code (5)
 
 ## Checks for PR2
 
@@ -32,5 +41,10 @@ Tracks backlog items from `AGENTS.md`. An item is done only with evidence (tests
 - Redaction is pattern-based and cannot catch every secret; raw output stays in the console and local attempt logs.
 - Generic-rule confidence values are still heuristic (A09/A10 replace them with evidence-based results).
 - On Windows, child processes are stopped with `taskkill /T /F`; there is no graceful-stop phase.
-- `--allow-retry` is a per-command declaration. Per-step policy from `.pipelinedoctor/policy.yaml` arrives with A07/A08.
+- `--allow-retry` is still required as the repeatability declaration; a team policy adds per-step permission on top (`--step`).
+- `retention` settings are validated and recorded but not enforced yet (old run folders are not deleted); planned with PR5 (run lifecycle).
+- Only `anthropic` counts as external AI. An `OLLAMA_HOST` pointing at another machine is not treated as egress.
+- `lint --context-revision` checks policy.yaml and CONTEXT.md in that revision, but lists runbooks/services/environments files only for folders on disk.
+- `git ls-tree` did not glob folder names in testing; `--literal-pathspecs` is kept as a defence anyway.
+- Context is not split into sections per call beyond headings; the agent asks for one heading at a time (`get_context`).
 - Breaking change: `run` no longer retries by default and `--log` was replaced by `--log-dir` (documented in the README).

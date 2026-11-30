@@ -13,7 +13,9 @@ from typing import Dict, List, Optional, Tuple
 
 import yaml
 
+from pipelinedoctor.linter import check_incidents_data
 from pipelinedoctor.models import Incident
+from pipelinedoctor.rules_engine import RulesError
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 DEFAULT_KB = DATA_DIR / "past_incidents.yaml"
@@ -30,23 +32,43 @@ def tokenize(text: str) -> List[str]:
     return [t.strip(".-") for t in TOKEN.findall(text.lower()) if t not in STOPWORDS]
 
 
+class KnowledgeBaseError(RulesError):
+    """Raised when an explicitly chosen knowledge base is missing or invalid."""
+
+
 def load_incidents(path: Optional[str] = None) -> List[Incident]:
-    """Load past incidents from YAML (CLI flag > env var > bundled default)."""
+    """Load past incidents from YAML (CLI flag > env var > bundled default).
+
+    A file chosen with --kb or PIPELINEDOCTOR_KB must exist and be valid. Only the bundled
+    default may be absent, in which case retrieval is simply skipped.
+    """
     chosen = path or os.environ.get("PIPELINEDOCTOR_KB")
     file_path = Path(chosen) if chosen else DEFAULT_KB
     if not file_path.is_file():
+        if chosen:
+            raise KnowledgeBaseError(
+                f"Knowledge base not found: {file_path}. "
+                "Fix hint: check --kb / PIPELINEDOCTOR_KB, or unset it to use the bundled incidents."
+            )
         return []
-    data = yaml.safe_load(file_path.read_text(encoding="utf-8")) or {}
+    try:
+        data = yaml.safe_load(file_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise KnowledgeBaseError(f"Knowledge base {file_path} is not valid YAML: {exc}") from exc
+    errors = [i for i in check_incidents_data(data, str(file_path)) if i.level == "error"]
+    if errors:
+        details = "\n".join(f"  - {i.location}: {i.message}" for i in errors)
+        raise KnowledgeBaseError(f"Knowledge base {file_path} is invalid (run 'pipelinedoctor lint'):\n{details}")
     return [
         Incident(
             id=item["id"],
             title=item["title"],
-            symptoms=" ".join(item.get("symptoms", "").split()),
-            root_cause=item.get("root_cause", ""),
-            fix=item.get("fix", ""),
+            symptoms=" ".join(item["symptoms"].split()),
+            root_cause=item["root_cause"],
+            fix=item["fix"],
             tags=item.get("tags", []),
         )
-        for item in data.get("incidents", [])
+        for item in data["incidents"]
     ]
 
 

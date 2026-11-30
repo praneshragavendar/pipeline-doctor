@@ -1,4 +1,5 @@
-from pipelinedoctor.knowledge import KnowledgeBase, load_incidents, tokenize
+import pytest
+from pipelinedoctor.knowledge import KnowledgeBaseError, KnowledgeBase, load_incidents, tokenize
 
 
 def test_tokenize_drops_stopwords():
@@ -27,5 +28,13 @@ def test_empty_knowledge_base_returns_nothing():
     assert KnowledgeBase([]).search("anything") == []
 
 
-def test_missing_kb_file_returns_empty(tmp_path):
-    assert load_incidents(str(tmp_path / "missing.yaml")) == []
+def test_explicit_missing_kb_is_an_error(tmp_path):
+    with pytest.raises(KnowledgeBaseError, match="not found"):
+        load_incidents(str(tmp_path / "missing.yaml"))
+
+
+def test_missing_bundled_kb_is_skipped(tmp_path, monkeypatch):
+    import pipelinedoctor.knowledge as knowledge
+    monkeypatch.delenv("PIPELINEDOCTOR_KB", raising=False)
+    monkeypatch.setattr(knowledge, "DEFAULT_KB", tmp_path / "absent.yaml")
+    assert load_incidents() == []

@@ -7,6 +7,7 @@ from typing import List, Optional
 
 import yaml
 
+from pipelinedoctor.linter import check_rules_data
 from pipelinedoctor.models import Rule, RuleMatch
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -27,7 +28,10 @@ def rules_path(explicit: Optional[str] = None) -> Path:
 
 
 def load_rules(path: Optional[str] = None) -> List[Rule]:
-    """Load and validate rules from YAML."""
+    """Load rules from YAML and reject anything `pipelinedoctor lint` would call an error.
+
+    Values are never coerced: a quoted "false" for `retryable` is an error, not True.
+    """
     file_path = rules_path(path)
     if not file_path.is_file():
         raise RulesError(
@@ -35,41 +39,28 @@ def load_rules(path: Optional[str] = None) -> List[Rule]:
             "Fix hint: pass --rules <file> or set PIPELINEDOCTOR_RULES."
         )
     try:
-        data = yaml.safe_load(file_path.read_text(encoding="utf-8")) or {}
+        data = yaml.safe_load(file_path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         raise RulesError(f"Rules file {file_path} is not valid YAML: {exc}") from exc
 
-    rules = []
-    required = {"id", "category", "severity", "patterns", "cause", "fix_hints"}
-    for index, item in enumerate(data.get("rules", [])):
-        missing = required - set(item)
-        if missing:
-            raise RulesError(
-                f"Rule #{index + 1} in {file_path} is missing: {', '.join(sorted(missing))}"
-            )
-        # Fail early on a bad regex instead of crashing in the middle of a scan.
-        for pattern in item["patterns"]:
-            try:
-                re.compile(pattern)
-            except re.error as exc:
-                raise RulesError(
-                    f"Rule {item['id']} has an invalid regex '{pattern}': {exc}"
-                ) from exc
-        rules.append(
-            Rule(
-                id=item["id"],
-                category=item["category"],
-                severity=item["severity"],
-                priority=int(item.get("priority", 50)),
-                patterns=item["patterns"],
-                cause=" ".join(item["cause"].split()),
-                fix_hints=item["fix_hints"],
-                retryable=bool(item.get("retryable", False)),
-            )
+    errors = [i for i in check_rules_data(data, str(file_path)) if i.level == "error"]
+    if errors:
+        details = "\n".join(f"  - {i.location}: {i.message}" for i in errors)
+        raise RulesError(f"Rules file {file_path} is invalid (run 'pipelinedoctor lint'):\n{details}")
+
+    return [
+        Rule(
+            id=item["id"],
+            category=item["category"],
+            severity=item["severity"],
+            priority=item.get("priority", 50),
+            patterns=item["patterns"],
+            cause=" ".join(item["cause"].split()),
+            fix_hints=item["fix_hints"],
+            retryable=item.get("retryable", False),
         )
-    if not rules:
-        raise RulesError(f"No rules found in {file_path}.")
-    return rules
+        for item in data["rules"]
+    ]
 
 
 def match_rules(text: str, rules: List[Rule], max_evidence: int = 3) -> List[RuleMatch]:

@@ -1,0 +1,60 @@
+# Reusable workflow: diagnose a failed GitHub Actions run with PipelineDoctor.
+#
+# It never checks out or runs the code being diagnosed: it only reads the run's logs through the
+# API, so it is safe to call from a privileged `workflow_run` job (including runs from fork PRs).
+# See examples/diagnose-failed-runs.yml for a caller.
+#
+# Permissions are set by the CALLING job (a reusable workflow cannot raise them):
+#   actions: read           always (runs, jobs, logs)
+#   pull-requests: write    only if comment: true
+name: PipelineDoctor diagnose (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      run-id:
+        description: The workflow run to diagnose.
+        type: string
+        required: true
+      comment:
+        description: Also create or update one comment on the run's pull request.
+        type: boolean
+        default: false
+      llm:
+        description: "none (rules + knowledge base only) or anthropic (needs the ANTHROPIC_API_KEY secret)."
+        type: string
+        default: none
+      pipelinedoctor-ref:
+        description: Git ref of PipelineDoctor to install.
+        type: string
+        default: main
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: false
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PipelineDoctor
+        env:
+          REF: ${{ inputs.pipelinedoctor-ref }}
+        run: pip install "pipelinedoctor @ git+https://github.com/praneshragavendar/pipeline-doctor@${REF}"
+
+      - name: Diagnose the run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run-id }}
+          COMMENT: ${{ inputs.comment }}
+          LLM: ${{ inputs.llm }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          args=(--repo "$GITHUB_REPOSITORY" --run-id "$RUN_ID" --github-summary)
+          if [ "$COMMENT" = "true" ]; then args+=(--comment); fi
+          if [ "$LLM" = "anthropic" ]; then export PIPELINEDOCTOR_LLM=anthropic; else args+=(--no-llm); fi
+          pipelinedoctor analyze-run "${args[@]}"

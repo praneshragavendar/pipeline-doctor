@@ -72,11 +72,11 @@ class DoctorState(TypedDict, total=False):
 
 
 def build_graph(rules: List[Rule], kb: KnowledgeBase, context: Optional[TeamContext] = None,
-                repo: Optional[RepoSnapshot] = None):
+                repo: Optional[RepoSnapshot] = None, history=None):
     """Wire the agents together and return a compiled LangGraph app."""
     context = context or TeamContext()
     policy = context.policy
-    tools = investigator.offered_tools(context, repo)
+    tools = investigator.offered_tools(context, repo, history)
     max_tool_calls = investigator.tool_budget(policy)
 
     def deadline() -> Tuple[float, str]:
@@ -224,7 +224,7 @@ def build_graph(rules: List[Rule], kb: KnowledgeBase, context: Optional[TeamCont
             observation, status = f"error: {policy.tool_refusal(action)}", "refused"
         else:
             try:
-                observation = investigator.run_tool(action, args, state["text"], kb, context, repo)
+                observation = investigator.run_tool(action, args, state["text"], kb, context, repo, history)
                 status = "error" if observation.startswith("error:") else "ok"
             except Exception as exc:  # a broken tool must not end the investigation
                 observation, status = f"error: tool {action} failed ({type(exc).__name__})", "error"
@@ -429,7 +429,8 @@ class Doctor:
     """
 
     def __init__(self, rules_file: Optional[str] = None, kb_file: Optional[str] = None,
-                 context: Optional[TeamContext] = None, repo: Optional[RepoSnapshot] = None, cache=None):
+                 context: Optional[TeamContext] = None, repo: Optional[RepoSnapshot] = None, cache=None,
+                 history=None):
         self.context = context or TeamContext()
         self.repo = repo
         self.cache = cache
@@ -443,7 +444,8 @@ class Doctor:
         except Exception as exc:  # fail closed: never use unredacted incident text
             raise RulesError(f"Could not redact secrets in the knowledge base ({exc}).") from exc
         self.kb = KnowledgeBase(incidents)
-        self.app = build_graph(self.rules, self.kb, self.context, repo)
+        self.history = history  # compare_runs provider (analyze-run)
+        self.app = build_graph(self.rules, self.kb, self.context, repo, history)
 
     def cache_key(self, log_file: str, use_llm: bool) -> str:
         from pipelinedoctor import __version__
@@ -454,6 +456,7 @@ class Doctor:
             "kb": hashlib.sha256(repr(self.kb.incidents).encode()).hexdigest(),
             "context": self.context.digest, "policy": repr(self.context.policy),
             "repo": self.repo.commit if self.repo else None,
+            "history": getattr(self.history, "cache_id", None),
             "harness": HARNESS_VERSION, "model": ai, "version": __version__,
         }
         return hashlib.sha256(repr(sorted(parts.items())).encode()).hexdigest()

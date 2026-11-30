@@ -9,6 +9,7 @@ Examples:
     pipelinedoctor run -- mvn -B package                          # diagnose a failed build (no retries)
     pipelinedoctor run --allow-retry -- mvn -B package            # also retry transient failures
     pipelinedoctor run --context .pipelinedoctor --context-revision origin/main --step build --allow-retry -- make
+    pipelinedoctor analyze-run --repo owner/name --run-id 123456 --github-summary   # a GitHub Actions run
     pipelinedoctor lint
     pipelinedoctor lint --context .pipelinedoctor                 # validate team context and policy
     pipelinedoctor rules
@@ -34,6 +35,8 @@ from pipelinedoctor.report import SCHEMA_VERSION as JSON_SCHEMA_VERSION
 from pipelinedoctor.report import to_json, to_junit_xml, to_markdown, to_text
 from pipelinedoctor.rules_engine import DEFAULT_RULES, RulesError, load_rules
 from pipelinedoctor.knowledge import DEFAULT_KB
+from pipelinedoctor.github import API_URL, GitHubClient, GitHubError
+from pipelinedoctor.ghrun import analyze_run, publish_comment, report_markdown
 from pipelinedoctor.lifecycle import RunLedger
 from pipelinedoctor.runner import EXIT_BLOCKED, RetryPolicy, run_summary_markdown, run_with_healing
 from pipelinedoctor.store import Store, StoreError, run_identity
@@ -54,6 +57,9 @@ def add_context_options(parser: argparse.ArgumentParser) -> None:
                              "tree, so a pull request cannot change its own policy.")
     parser.add_argument("--service", help="Service scope to apply from the policy (explicit, never guessed).")
     parser.add_argument("--environment", help="Environment scope to apply from the policy.")
+
+
+def add_repo_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--repo", metavar="DIR",
                         help="Git repository the AI agent may read (files, commit diff, CI config) at --commit. "
                              "Default: $PIPELINEDOCTOR_REPO; none = no repository tools.")
@@ -116,6 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Reuse finished diagnoses from this state store when nothing that affects them "
                               "changed. Default: $PIPELINEDOCTOR_STATE_DB; none = no cache.")
     add_context_options(analyze)
+    add_repo_options(analyze)
 
     run = sub.add_parser(
         "run",
@@ -147,7 +154,29 @@ def build_parser() -> argparse.ArgumentParser:
                                                          "or $PIPELINEDOCTOR_STATE_DB).")
     run.add_argument("--no-state", action="store_true", help="Don't record this run in the state store.")
     add_context_options(run)
+    add_repo_options(run)
     run.add_argument("cmd", nargs=argparse.REMAINDER, help="The command to run, after '--'.")
+
+    ar = sub.add_parser(
+        "analyze-run", help="Diagnose the failed jobs of a GitHub Actions run (reads logs through the API).",
+        description="Needs a token in GITHUB_TOKEN (or GH_TOKEN) with actions: read; "
+                    "--comment also needs pull-requests: write.")
+    ar.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"), help="owner/name (default: $GITHUB_REPOSITORY).")
+    ar.add_argument("--run-id", type=int, required=True, help="The workflow run to diagnose.")
+    ar.add_argument("--job", help="Only this job (default: every failed job).")
+    ar.add_argument("--no-compare", action="store_true", help="Don't compare with the last successful run.")
+    ar.add_argument("--comment", action="store_true",
+                    help="Also create or update one comment on the run's pull request (opt-in).")
+    ar.add_argument("--comment-author", default="github-actions[bot]",
+                    help="Login that posts the comment, used to find it again (default: github-actions[bot]).")
+    ar.add_argument("--github-summary", action="store_true", help="Append the report to the GitHub job summary.")
+    ar.add_argument("--format", choices=["text", "json", "markdown"], default="text")
+    ar.add_argument("--api-url", default=os.environ.get("GITHUB_API_URL") or API_URL, help="GitHub API address.")
+    ar.add_argument("--rules", help="Custom rules YAML.")
+    ar.add_argument("--kb", help="Custom knowledge base YAML.")
+    ar.add_argument("--no-llm", action="store_true", help="Never call the LLM.")
+    ar.add_argument("--state-db", metavar="FILE", help="Reuse finished diagnoses from this state store.")
+    add_context_options(ar)
 
     lint = sub.add_parser("lint", help="Validate rules and knowledge-base YAML files (use as a CI gate).")
     lint.add_argument("--rules", help=f"Rules file to lint (default: bundled {DEFAULT_RULES.name}).")
@@ -196,6 +225,53 @@ def run_analyze(args: argparse.Namespace) -> int:
 
     if args.fail_on_unknown and any(d.status == "unknown" for d in diagnoses):
         return EXIT_UNKNOWN
+    return EXIT_OK
+
+
+def run_analyze_run(args: argparse.Namespace) -> int:
+    """Diagnoses another workflow's failure: exit 0 when done, 3 when the run can't be read. Never the build's status."""
+    import tempfile
+
+    context = context_from_args(args)
+    cache = open_cache(args.state_db or os.environ.get("PIPELINEDOCTOR_STATE_DB"))
+    try:
+        client = GitHubClient(os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"), api_url=args.api_url)
+        with tempfile.TemporaryDirectory(prefix="pipelinedoctor-") as workdir:
+            run, results = analyze_run(
+                client, args.repo or "", args.run_id,
+                lambda history: Doctor(rules_file=args.rules, kb_file=args.kb, context=context, cache=cache,
+                                       history=history),
+                Path(workdir), job=args.job, compare=not args.no_compare, use_llm=not args.no_llm)
+    except GitHubError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_INPUT_ERROR
+    report = report_markdown(args.repo, run, results)
+    comment = None
+    if args.comment:
+        pr = GitHubClient.pull_request(run)
+        if pr is None:
+            print("warning: this run has no pull request in this repository (pushes and fork PRs have none); "
+                  "comment skipped", file=sys.stderr)
+        else:
+            try:
+                comment = publish_comment(client, args.repo, pr, run, report, author=args.comment_author)
+            except GitHubError as exc:
+                print(f"warning: the PR comment was not posted: {exc}", file=sys.stderr)
+    if args.format == "json":
+        print(json.dumps({
+            "schema_version": JSON_SCHEMA_VERSION, "repo": args.repo, "run_id": args.run_id, "comment": comment,
+            "jobs": [{"job": j.get("name"), "job_id": j.get("id"), "diagnosis": d.to_dict()} for j, d in results],
+        }, indent=2))
+    elif args.format == "markdown":
+        print(report)
+    else:
+        if not results:
+            print(f"Run {args.run_id}: no failed jobs to diagnose.")
+        print("\n\n".join(to_text(d) for _, d in results))
+        if comment:
+            print(f"\n[pipelinedoctor] {comment}")
+    if args.github_summary:
+        write_github_summary(report)
     return EXIT_OK
 
 
@@ -319,6 +395,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return run_lint(args)
         if args.command == "run":
             return run_run(args)
+        if args.command == "analyze-run":
+            return run_analyze_run(args)
         return run_rules(args)
     except RulesError as exc:
         print(f"error: {exc}", file=sys.stderr)

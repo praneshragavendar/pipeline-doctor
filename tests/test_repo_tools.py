@@ -173,7 +173,7 @@ def test_repo_tools_are_not_offered_without_a_repo(monkeypatch):
 
 def test_repo_tool_without_repo_and_compare_runs_explain_themselves():
     assert "--repo" in investigator.run_tool("read_repo_file", {"path": "a"}, "", None)
-    assert "provider" in investigator.run_tool("compare_runs", {}, "", None)
+    assert "history" in investigator.run_tool("compare_runs", {}, "", None)
 
 
 def test_unsafe_suggestions_are_removed(monkeypatch):

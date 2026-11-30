@@ -36,3 +36,21 @@ def test_junit_escapes_special_characters(tmp_path, capsys):
     main(["analyze", str(log), "--format", "junit"])
     root = ET.fromstring(capsys.readouterr().out.split("\n", 1)[1])
     assert '<file name="a&b">' in root.find("testcase/failure").text
+
+
+def test_junit_stays_valid_with_terminal_colour_codes(tmp_path, capsys):
+    log = tmp_path / "ansi.log"
+    log.write_text("\x1b[31mPermission denied\x1b[0m: /opt/app \x00\x07\n", encoding="utf-8")
+    main(["analyze", str(log), "--format", "junit", "--no-llm"])
+    root = ET.fromstring(capsys.readouterr().out.split("\n", 1)[1])
+    assert "Permission denied" in root.find("testcase/failure").text
+
+
+def test_markdown_evidence_cannot_break_out_of_its_code_block(tmp_path):
+    from pipelinedoctor.agents import Doctor
+    from pipelinedoctor.report import to_markdown
+    log = tmp_path / "fence.log"
+    log.write_text("Permission denied ``` **injected** <script>\n", encoding="utf-8")
+    md = to_markdown(Doctor().diagnose(str(log), use_llm=False))
+    fence = md.split("<summary>Evidence</summary>\n\n", 1)[1].split("\n", 1)[0]
+    assert set(fence) == {"`"} and len(fence) > 3

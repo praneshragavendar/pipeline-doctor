@@ -79,9 +79,9 @@ jobs:
       - name: Install PipelineDoctor
         run: pip install -e .
 
-      - name: Self-healing run (a network blip is retried automatically)
+      - name: Self-healing run (a network blip is retried; retries are opted in with --allow-retry)
         run: >
-          pipelinedoctor run --backoff 2 --no-llm --github-summary
+          pipelinedoctor run --allow-retry --backoff 2 --no-llm --github-summary
           -- python scripts/flaky_build.py "$RUNNER_TEMP/flaky_marker"
 
       - name: Cache the model download

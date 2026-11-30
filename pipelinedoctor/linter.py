@@ -44,14 +44,25 @@ def _load_yaml(path: Path, issues: List[LintIssue]):
         return None
 
 
+def _is_text(value) -> bool:
+    return isinstance(value, str) and value.strip() != ""
+
+
 def lint_rules(path: str) -> List[LintIssue]:
     """Validate a rules YAML file."""
-    file_path = Path(path)
     issues: List[LintIssue] = []
-    data = _load_yaml(file_path, issues)
+    data = _load_yaml(Path(path), issues)
     if data is None:
         return issues
+    return check_rules_data(data, path)
 
+
+def check_rules_data(data, path: str) -> List[LintIssue]:
+    """Validate already-parsed rules data. Shared by `lint` and the runtime loader."""
+    issues: List[LintIssue] = []
+    if not isinstance(data, dict):
+        return [LintIssue(path, "-", "error", "top level must be a mapping with a 'rules:' key",
+                          "start the file with 'rules:' followed by a list")]
     rules = data.get("rules")
     if not isinstance(rules, list) or not rules:
         return [LintIssue(path, "rules", "error", "no 'rules:' list found", "the file must start with 'rules:' followed by a list")]
@@ -68,6 +79,9 @@ def lint_rules(path: str) -> List[LintIssue]:
         for key in ("id", "category", "severity", "patterns", "cause", "fix_hints"):
             if not rule.get(key):
                 issues.append(LintIssue(path, where, "error", f"missing '{key}'", f"add a '{key}:' field to this rule"))
+        for key in ("id", "category", "severity", "cause"):
+            if rule.get(key) and not _is_text(rule[key]):
+                issues.append(LintIssue(path, where, "error", f"'{key}' must be text", f"write {key} as a plain string"))
         if rule_id and not ID_FORMAT.match(str(rule_id)):
             issues.append(LintIssue(path, where, "warning", f"id '{rule_id}' is not UPPER_SNAKE_CASE", "rename it, e.g. MY_RULE_NAME"))
         if rule_id in seen_ids:
@@ -79,7 +93,7 @@ def lint_rules(path: str) -> List[LintIssue]:
             issues.append(LintIssue(path, where, "error", f"severity '{severity}' is not allowed",
                                     f"use one of: {', '.join(sorted(ALLOWED_SEVERITIES))}"))
         priority = rule.get("priority", 50)
-        if not isinstance(priority, int) or not 0 <= priority <= 100:
+        if isinstance(priority, bool) or not isinstance(priority, int) or not 0 <= priority <= 100:
             issues.append(LintIssue(path, where, "error", f"priority '{priority}' must be an integer 0-100", "set e.g. priority: 60"))
 
         patterns = rule.get("patterns") or []
@@ -87,6 +101,10 @@ def lint_rules(path: str) -> List[LintIssue]:
             issues.append(LintIssue(path, where, "error", "'patterns' must be a list", "write each pattern on its own '- ' line"))
             patterns = []
         for pattern in patterns:
+            if not _is_text(pattern):
+                issues.append(LintIssue(path, where, "error", f"pattern {pattern!r} must be non-empty text",
+                                        "write each pattern as a quoted string"))
+                continue
             try:
                 compiled = re.compile(str(pattern))
             except re.error as exc:
@@ -105,7 +123,10 @@ def lint_rules(path: str) -> List[LintIssue]:
                                     "write 'retryable: true' only for temporary failures that pass on a re-run"))
 
         hints = rule.get("fix_hints") or []
-        if isinstance(hints, list) and len(hints) < 2:
+        if not isinstance(hints, list) or not all(_is_text(h) for h in hints):
+            issues.append(LintIssue(path, where, "error", "'fix_hints' must be a list of text",
+                                    "write each hint on its own '- ' line"))
+        elif len(hints) < 2:
             issues.append(LintIssue(path, where, "warning", "only one fix hint", "give at least two concrete things to try"))
     return issues
 
@@ -116,6 +137,15 @@ def lint_incidents(path: str) -> List[LintIssue]:
     data = _load_yaml(Path(path), issues)
     if data is None:
         return issues
+    return check_incidents_data(data, path)
+
+
+def check_incidents_data(data, path: str) -> List[LintIssue]:
+    """Validate already-parsed knowledge-base data. Shared by `lint` and the runtime loader."""
+    issues: List[LintIssue] = []
+    if not isinstance(data, dict):
+        return [LintIssue(path, "-", "error", "top level must be a mapping with an 'incidents:' key",
+                          "start the file with 'incidents:' followed by a list")]
     incidents = data.get("incidents")
     if not isinstance(incidents, list) or not incidents:
         return [LintIssue(path, "incidents", "error", "no 'incidents:' list found", "the file must start with 'incidents:' followed by a list")]
@@ -129,6 +159,11 @@ def lint_incidents(path: str) -> List[LintIssue]:
         for key in ("id", "title", "symptoms", "root_cause", "fix"):
             if not incident.get(key):
                 issues.append(LintIssue(path, where, "error", f"missing '{key}'", f"add a '{key}:' field"))
+            elif not _is_text(incident[key]):
+                issues.append(LintIssue(path, where, "error", f"'{key}' must be text", f"write {key} as a plain string"))
+        tags = incident.get("tags", [])
+        if not isinstance(tags, list) or not all(_is_text(t) for t in tags):
+            issues.append(LintIssue(path, where, "error", "'tags' must be a list of text", "write tags like [maven, network]"))
         incident_id = incident.get("id")
         if incident_id and not INCIDENT_ID_FORMAT.match(str(incident_id)):
             issues.append(LintIssue(path, where, "warning", f"id '{incident_id}' should look like INC-001", "use the INC-### format"))

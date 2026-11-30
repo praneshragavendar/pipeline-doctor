@@ -8,4 +8,5 @@ dist/
 venv/
 .env
 .pipelinedoctor/runs/
+.pipelinedoctor/state.db
 docs/STUDY_NOTES.md

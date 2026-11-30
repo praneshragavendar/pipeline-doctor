@@ -34,7 +34,9 @@ from pipelinedoctor.report import SCHEMA_VERSION as JSON_SCHEMA_VERSION
 from pipelinedoctor.report import to_json, to_junit_xml, to_markdown, to_text
 from pipelinedoctor.rules_engine import DEFAULT_RULES, RulesError, load_rules
 from pipelinedoctor.knowledge import DEFAULT_KB
-from pipelinedoctor.runner import RetryPolicy, run_summary_markdown, run_with_healing
+from pipelinedoctor.lifecycle import RunLedger
+from pipelinedoctor.runner import EXIT_BLOCKED, RetryPolicy, run_summary_markdown, run_with_healing
+from pipelinedoctor.store import Store, StoreError, run_identity
 
 # Exit codes so CI pipelines can react to the result.
 EXIT_OK = 0
@@ -110,6 +112,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     analyze.add_argument("--github-summary", action="store_true",
                          help="Also append the Markdown report to the GitHub Actions job summary.")
+    analyze.add_argument("--state-db", metavar="FILE",
+                         help="Reuse finished diagnoses from this state store when nothing that affects them "
+                              "changed. Default: $PIPELINEDOCTOR_STATE_DB; none = no cache.")
     add_context_options(analyze)
 
     run = sub.add_parser(
@@ -135,6 +140,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--github-summary", action="store_true", help="Append the run report to the GitHub job summary.")
     run.add_argument("--step", help="Name of this pipeline step (e.g. build). A team policy only allows retries "
                                     "for steps it lists. Default: $PIPELINEDOCTOR_STEP.")
+    run.add_argument("--operation-id", help="Stable ID for this operation. A repeat with the same ID is never "
+                                            "run twice (GitHub Actions run/job IDs are used automatically).")
+    run.add_argument("--state-db", metavar="FILE", help="State store file (default: .pipelinedoctor/state.db, "
+                                                         "or $PIPELINEDOCTOR_STATE_DB).")
+    run.add_argument("--no-state", action="store_true", help="Don't record this run in the state store.")
     add_context_options(run)
     run.add_argument("cmd", nargs=argparse.REMAINDER, help="The command to run, after '--'.")
 
@@ -150,8 +160,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def open_cache(path: Optional[str]) -> Optional[Store]:
+    if not path:
+        return None
+    try:
+        return Store(path)
+    except StoreError as exc:
+        print(f"warning: diagnosis cache is off: {exc}", file=sys.stderr)
+        return None
+
+
 def run_analyze(args: argparse.Namespace) -> int:
-    doctor = Doctor(rules_file=args.rules, kb_file=args.kb, context=context_from_args(args), repo=repo_from_args(args))
+    doctor = Doctor(rules_file=args.rules, kb_file=args.kb, context=context_from_args(args), repo=repo_from_args(args),
+                    cache=open_cache(args.state_db or os.environ.get("PIPELINEDOCTOR_STATE_DB")))
     diagnoses = []
     for log in args.logs:
         try:
@@ -205,12 +226,36 @@ def run_run(args: argparse.Namespace) -> int:
     doctor = Doctor(rules_file=args.rules, kb_file=args.kb, context=context, repo=repo_from_args(args))
     policy = RetryPolicy(enabled=args.allow_retry, max_retries=max(0, args.max_retries),
                          backoff=max(0.0, args.backoff), max_elapsed=max(0.0, args.max_retry_time))
+    step = args.step or os.environ.get("PIPELINEDOCTOR_STEP") or None
+    run_dir = Path(args.log_dir) if args.log_dir else new_run_dir()
+    timeout = args.timeout if args.timeout > 0 else None
+    ledger = None
+    if not args.no_state:
+        ident = run_identity(args.operation_id, step)
+        db = args.state_db or os.environ.get("PIPELINEDOCTOR_STATE_DB") or str(Path(".pipelinedoctor") / "state.db")
+        try:
+            store = Store(db)
+        except StoreError as exc:
+            if ident.stable:  # duplicates can't be detected without the store, so don't risk running twice
+                print(f"error: the state store is needed for --operation-id and could not be used: {exc}",
+                      file=sys.stderr)
+                return EXIT_BLOCKED
+            print(f"warning: state store unavailable, this run is not recorded: {exc}", file=sys.stderr)
+        else:
+            if context.policy.attempt_log_days:
+                try:
+                    store.cleanup(context.policy.attempt_log_days, str(run_dir.parent))
+                except (StoreError, OSError) as exc:
+                    print(f"warning: retention cleanup failed: {exc}", file=sys.stderr)
+            ledger = RunLedger(store, ident, owner=f"{os.getpid()}-{uuid.uuid4().hex[:8]}", step=step,
+                               lease_seconds=(timeout or 3600) * (1 + max(0, args.max_retries)),
+                               warn=lambda m: print(f"warning: {m}", file=sys.stderr))
     # Machine formats keep stdout for the report only; progress and command output go to stderr.
     progress = sys.stdout if args.format == "text" else sys.stderr
     result = run_with_healing(
-        command, doctor, Path(args.log_dir) if args.log_dir else new_run_dir(), policy=policy,
-        use_llm=not args.no_llm, shell=args.shell, timeout=args.timeout if args.timeout > 0 else None, out=progress,
-        team_policy=context.policy, step=args.step or os.environ.get("PIPELINEDOCTOR_STEP") or None,
+        command, doctor, run_dir, policy=policy,
+        use_llm=not args.no_llm, shell=args.shell, timeout=timeout, out=progress,
+        team_policy=context.policy, step=step, ledger=ledger,
     )
     diagnosis_md = to_markdown(result.diagnosis) if result.diagnosis else ""
     report = run_summary_markdown(result, diagnosis_md)
@@ -218,7 +263,8 @@ def run_run(args: argparse.Namespace) -> int:
         print(json.dumps({
             "schema_version": JSON_SCHEMA_VERSION,
             "command": result.command, "exit_code": result.exit_code, "healed": result.healed,
-            "run_dir": result.run_dir,
+            "run_dir": result.run_dir, "run_key": result.run_key, "state": result.state,
+            "logs_deleted": result.logs_deleted,
             "attempts": [a.__dict__ for a in result.attempts],
             "diagnosis": result.diagnosis.to_dict() if result.diagnosis else None,
         }, indent=2))
@@ -227,7 +273,8 @@ def run_run(args: argparse.Namespace) -> int:
     else:
         print()
         status = "RECOVERED" if result.healed else ("OK" if result.succeeded else "FAILED")
-        print(f"[pipelinedoctor] {status} after {len(result.attempts)} attempt(s); logs in {result.run_dir}")
+        state = f"; state {result.state}" if result.state else ""
+        print(f"[pipelinedoctor] {status} after {len(result.attempts)} attempt(s); logs in {result.run_dir}{state}")
         for a in result.attempts:
             print(f"  attempt {a.number}: exit {a.exit_code}, {a.outcome}{' - ' + a.detail if a.detail else ''}")
         if result.diagnosis and not result.succeeded:

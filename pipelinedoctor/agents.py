@@ -416,13 +416,23 @@ def _incident_summaries(similar) -> List[dict]:
     ]
 
 
+# Investigation endings worth reusing. Timeouts and provider failures may go differently next time.
+CACHEABLE = ("rule_match", "diagnosed", "not_run", "insufficient_evidence")
+
+
 class Doctor:
-    """Convenience wrapper: load rules + knowledge base once, diagnose many logs."""
+    """Convenience wrapper: load rules + knowledge base once, diagnose many logs.
+
+    With a cache (a store.Store), a finished diagnosis is reused when nothing that could change it
+    changed: log content, rules, knowledge base, team context and policy, repository commit,
+    harness version and model. Only diagnoses are cached, never retry decisions.
+    """
 
     def __init__(self, rules_file: Optional[str] = None, kb_file: Optional[str] = None,
-                 context: Optional[TeamContext] = None, repo: Optional[RepoSnapshot] = None):
+                 context: Optional[TeamContext] = None, repo: Optional[RepoSnapshot] = None, cache=None):
         self.context = context or TeamContext()
         self.repo = repo
+        self.cache = cache
         self.rules = load_rules(rules_file)
         # Incident text can also end up in prompts and reports, so it is masked too.
         try:
@@ -435,7 +445,38 @@ class Doctor:
         self.kb = KnowledgeBase(incidents)
         self.app = build_graph(self.rules, self.kb, self.context, repo)
 
+    def cache_key(self, log_file: str, use_llm: bool) -> str:
+        from pipelinedoctor import __version__
+        ai = llm.describe() if use_llm and llm.is_configured() else "none"
+        parts = {
+            "log": hashlib.sha256(load_log(log_file).text.encode()).hexdigest(),
+            "rules": hashlib.sha256(repr(self.rules).encode()).hexdigest(),
+            "kb": hashlib.sha256(repr(self.kb.incidents).encode()).hexdigest(),
+            "context": self.context.digest, "policy": repr(self.context.policy),
+            "repo": self.repo.commit if self.repo else None,
+            "harness": HARNESS_VERSION, "model": ai, "version": __version__,
+        }
+        return hashlib.sha256(repr(sorted(parts.items())).encode()).hexdigest()
+
     def diagnose(self, log_file: str, use_llm: bool = True) -> Diagnosis:
+        key = None
+        if self.cache is not None:
+            try:
+                key = self.cache_key(log_file, use_llm)
+                cached = self.cache.cache_get(key)
+                if cached:
+                    diagnosis = Diagnosis(**cached)
+                    diagnosis.log_file = log_file
+                    diagnosis.notes = diagnosis.notes + [f"Reused a cached diagnosis (inputs unchanged, key {key[:12]})."]
+                    return diagnosis
+            except Exception:  # a broken cache never blocks a diagnosis
+                key = None
         # recursion_limit bounds the graph even if something goes wrong (each step = 1 node).
         final_state = self.app.invoke({"log_file": log_file, "use_llm": use_llm}, {"recursion_limit": 80})
-        return final_state["diagnosis"]
+        diagnosis = final_state["diagnosis"]
+        if key and diagnosis.investigation.get("outcome") in CACHEABLE:
+            try:
+                self.cache.cache_put(key, diagnosis.to_dict())
+            except Exception:
+                pass
+        return diagnosis

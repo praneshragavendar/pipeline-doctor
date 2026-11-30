@@ -5,7 +5,8 @@ investigation:
   max_duration_seconds: 90
   max_tool_calls: 10
   max_llm_calls: 8
-  allowed_tools: [search_log, read_lines, search_incidents, get_context, get_runbook]
+  allowed_tools: [search_log, read_lines, search_incidents, get_context, get_runbook,
+                  read_repo_file, get_commit_diff, get_pipeline_config]
   allow_external_llm: false
 execution:
   mode: diagnose_only

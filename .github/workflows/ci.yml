@@ -116,7 +116,8 @@ jobs:
           for name in ("terraform_state_lock", "unknown_custom_tool"):
               d = json.load(open(f"agent-results/{name}.json"))
               steps = [s["action"] for s in d["agent_trace"]]
-              print(f"{name}: source={d['source']} status={d['status']} confidence={d['confidence']} steps={steps}")
+              print(f"{name}: source={d['source']} status={d['status']} certainty={d['certainty']} "
+                    f"outcome={d['investigation']['outcome']} evidence={d['evidence_lines']} steps={steps}")
               print(f"  cause: {d['cause']}")
               for hint in d["fix_hints"]:
                   print(f"  fix: {hint}")

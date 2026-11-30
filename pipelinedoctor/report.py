@@ -8,7 +8,7 @@ from typing import List
 from pipelinedoctor.models import Diagnosis
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: 'confidence' (a number) replaced by 'certainty' (a label); evidence and investigation fields
 
 
 def to_json(diagnoses: List[Diagnosis]) -> str:
@@ -54,7 +54,7 @@ def to_text(diagnosis: Diagnosis) -> str:
         "=" * 70,
         f"Category   : {diagnosis.category}",
         f"Severity   : {diagnosis.severity}",
-        f"Confidence : {int(diagnosis.confidence * 100)}%  (source: {diagnosis.source})",
+        f"Certainty  : {diagnosis.certainty}  (source: {diagnosis.source}; a label from the evidence, not a probability)",
     ]
     if diagnosis.llm:
         lines.append(f"LLM        : {diagnosis.llm}")
@@ -67,6 +67,12 @@ def to_text(diagnosis: Diagnosis) -> str:
         numbers = diagnosis.evidence_lines if len(diagnosis.evidence_lines) == len(diagnosis.evidence) else []
         lines += [f"  > {f'L{n}: ' if numbers else ''}{line[:150]}"
                   for n, line in zip(numbers or [0] * len(diagnosis.evidence), diagnosis.evidence)]
+    if diagnosis.alternatives:
+        lines += ["", "Other possible causes:"] + [f"  - {a}" for a in diagnosis.alternatives]
+    if diagnosis.missing_evidence:
+        lines += ["", "What would confirm it:"] + [f"  - {m}" for m in diagnosis.missing_evidence]
+    if diagnosis.evidence_refs:
+        lines += ["", "Evidence used:"] + [f"  - {_ref(r)}" for r in diagnosis.evidence_refs]
     if diagnosis.similar_incidents:
         lines += ["", "Similar past incidents:"]
         lines += [
@@ -82,7 +88,15 @@ def to_text(diagnosis: Diagnosis) -> str:
         lines += ["", "Team context used:"] + [f"  - {_provenance(c)}" for c in diagnosis.context]
     if diagnosis.notes:
         lines += ["", "Notes:"] + [f"  - {note}" for note in diagnosis.notes]
+    outcome = diagnosis.investigation.get("outcome")
+    if outcome and outcome not in ("rule_match", "diagnosed", "not_run"):
+        lines += ["", f"Investigation ended: {outcome}"]
     return "\n".join(lines)
+
+
+def _ref(entry: dict) -> str:
+    span = f" lines {entry['lines'][0]}-{entry['lines'][1]}" if entry.get("lines") else ""
+    return f"{entry['id']}: {entry['source']}{span} (sha256:{entry['sha256'][:12]})"
 
 
 def _provenance(entry: dict) -> str:
@@ -105,10 +119,14 @@ def to_markdown(diagnosis: Diagnosis) -> str:
                  f"| Step | Tool | Arguments | Why | Result |\n| --- | --- | --- | --- | --- |\n{rows}\n")
     return (
         f"## PipelineDoctor: {diagnosis.category}\n\n"
-        f"**Status:** {diagnosis.status} | **Confidence:** {int(diagnosis.confidence * 100)}% "
+        f"**Status:** {diagnosis.status} | **Certainty:** {diagnosis.certainty} "
         f"| **Source:** {diagnosis.source}\n\n"
         f"**Likely cause:** {diagnosis.cause}\n\n"
         f"**How to fix:**\n{hints}\n{trace}\n"
+        + ("**Other possible causes:** " + "; ".join(_cell(a, 200) for a in diagnosis.alternatives) + "\n\n"
+           if diagnosis.alternatives else "")
+        + ("**Evidence used:** " + "; ".join(_cell(_ref(r), 200) for r in diagnosis.evidence_refs) + "\n\n"
+           if diagnosis.evidence_refs else "")
         + ("".join(f"> {_cell(n, 300)}\n" for n in diagnosis.notes) + "\n" if diagnosis.notes else "")
         + ("**Team context used:** " + "; ".join(_cell(_provenance(c), 200) for c in diagnosis.context) + "\n\n"
            if diagnosis.context else "")
@@ -134,7 +152,7 @@ def to_junit_xml(diagnoses: List[Diagnosis]) -> str:
         tag = "failure" if d.status == "diagnosed" else "error"
         details = ET.SubElement(case, tag, message=_xml_safe(f"{d.category}: {d.cause}"), type=d.rule_id or "UNKNOWN")
         details.text = _xml_safe("\n".join(
-            [f"Confidence: {int(d.confidence * 100)}% (source: {d.source})", "How to fix:"]
+            [f"Certainty: {d.certainty} (source: {d.source})", "How to fix:"]
             + [f"  {n}. {h}" for n, h in enumerate(d.fix_hints, start=1)]
             + ["Evidence:"] + [f"  > {line}" for line in d.evidence]
             + (["Agent investigation:"] + [f"  {_step_line(t)}" for t in d.agent_trace] if d.agent_trace else [])

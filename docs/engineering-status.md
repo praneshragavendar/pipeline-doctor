@@ -12,7 +12,17 @@ Tracks backlog items from `AGENTS.md`. An item is done only with evidence (tests
 | A06 | Redaction boundary before prompts/reports/summaries; external AI opt-in; fail closed | Done | `tests/test_privacy.py` (no seeded secret in text/JSON/Markdown/JUnit or in the LLM prompt, env-var values, key alone ≠ opt-in, redaction failure stops analysis and never calls the LLM, secrets in the `run` command line are masked); all 8 sample logs give unchanged diagnoses with no false masking |
 | A07 | Optional team context: trusted folders (`--context`, layered) or a git revision (`--context-revision`); provenance (path, scope, revision, sha256); bounded, text-only, redacted; explicit service/environment selection; generic mode when absent; fail closed when unreadable | Done | `tests/test_context.py` (generic mode, missing files, missing folder fails closed, provenance and digest stability, secret masked + lint error, oversized, binary, stale review date, symlinked context/policy/runbook, runbook path traversal, section retrieval, service scope, conflicting layers keep both, agent reads context and report records it, PR working-tree change ignored with trusted revision, unknown revision, symlink committed in git, option-like revision, literal folder names, unreadable context never stops `run`) |
 | A08 | Policy schema v1 (investigation budgets/tools/egress, retry steps/repeatability/limits, `diagnose_only`, retention, redaction); one validator for lint and runtime; tighten-only layering; enforcement at tool dispatch, before each model call and at the retry decision, with reasons | Done | `tests/test_policy.py` (example policy valid, 13 malformed cases, child tightens, inheritance, first file grants only what it says, scopes tighten, scope can't grant, scope selection required, retry refusals with reasons, CLI retry allowed/denied/capped, malformed policy keeps exit code, disallowed tool refused at dispatch, tool/model/time budgets, external AI blocked while local works, policy text not in prompt, `lint --context`) |
-| A09–A17 | Remaining backlog | Not started | – |
+| A09 | Harness contract: typed tool arguments and final schema, qualitative certainty (no percentages), reply/response size limits, NaN/Infinity rejected, one global deadline passed to every model call, fallback skipped without time, transient-only provider retry, named outcomes, instructions in the system message and log/tool text in data blocks | Done | `tests/test_harness.py` (12 invalid actions incl. NaN/Infinity/`{}`/wrong types/extra args/unknown tool, 9 invalid finals, invented and unseen line IDs, ranges, one-shot must cite shown lines, certainty caps, rules certainty and schema v2, clean log stays unknown, timeout/provider/malformed outcomes, tool crash recorded, call counts, remaining time per call, no fallback after deadline, transient retry once / permanent never / no time no retry, malformed Ollama and Anthropic responses, HTTP 503 vs 401, log injection stays inside the data block) |
+| A10 | Read-only repo tools at one commit (`read_repo_file`, `get_commit_diff`, `get_pipeline_config`), `compare_runs` interface (no provider yet), evidence IDs with source, line range and sha256, deterministic reference checks, alternatives and missing evidence, unsafe suggestions removed, abstain without a real log line | Done | `tests/test_repo_tools.py` (commit not working tree, older commit and line window, secrets masked in files and diffs, diff vs parent and vs base, CI files listed, 7 path escapes, symlink, large and binary files, repository diff drivers never run, unknown commit, agent cites a diff with provenance, tool result alone abstains, invented E IDs rejected, tools not offered without `--repo`, unsafe hints removed or rejected, CLI flags and bad repo warning) |
+| A11–A17 | Remaining backlog | Not started | – |
+
+## Checks for PR4
+
+- `python -m pytest -q`: 280 passed (Linux, Python 3.13)
+- `pipelinedoctor lint --strict` and `lint --strict --context engineering-skills/examples/.pipelinedoctor`: 0 errors, 0 warnings
+- `compileall`, `git diff --check`: clean
+- Sample logs (rules only): same rule for all 8 logs as before; certainty `high`/`medium` instead of 90%/80%
+- Not run here: the CI `agent` job with a real Ollama model (needs the model download); it now prints certainty, outcome and cited lines
 
 ## Checks for PR3
 
@@ -39,7 +49,11 @@ Tracks backlog items from `AGENTS.md`. An item is done only with evidence (tests
 
 - Ctrl-C handling was implemented but not tested automatically (needs a real terminal).
 - Redaction is pattern-based and cannot catch every secret; raw output stays in the console and local attempt logs.
-- Generic-rule confidence values are still heuristic (A09/A10 replace them with evidence-based results).
+- Rule certainty (`high` with several evidence lines, `medium` with one) is still a heuristic label, not measured accuracy; measuring it is the M4 evaluation work.
+- Evidence verification checks that references are real and were shown to the agent. It does not yet score whether the cited lines support or contradict the cause; a model verifier is only worth adding if the M4 evaluation shows it helps.
+- The stricter final-answer schema (evidence + certainty) is new for small local models; the CI `agent` job is the check that `qwen2.5:7b` still follows it.
+- `get_commit_diff` output is cut at 60 KB and shown to the agent in 1500-character pieces; very large commits are only partly visible.
+- A git process that hangs while its output is being read is not killed by the timeout (reads are size-bounded, not time-bounded).
 - On Windows, child processes are stopped with `taskkill /T /F`; there is no graceful-stop phase.
 - `--allow-retry` is still required as the repeatability declaration; a team policy adds per-step permission on top (`--step`).
 - `retention` settings are validated and recorded but not enforced yet (old run folders are not deleted); planned with PR5 (run lifecycle).

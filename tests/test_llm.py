@@ -4,22 +4,22 @@ from pipelinedoctor import llm
 
 
 def test_parse_reply_extracts_json_from_text():
-    reply = 'Here you go: {"category": "Network", "cause": "DNS failed", "fix_hints": ["check DNS"], "confidence": 0.7}'
+    reply = ('Here you go: {"category": "Network", "cause": "DNS failed", "fix_hints": ["check DNS"], '
+             '"evidence": ["L3"], "certainty": "medium"}')
     result = llm.parse_reply(reply)
-    assert result["category"] == "Network"
-    assert result["fix_hints"] == ["check DNS"]
+    assert result["category"] == "Network" and result["fix_hints"] == ["check DNS"] and result["evidence"] == ["L3"]
 
 
-def test_parse_reply_caps_confidence():
-    reply = '{"category": "x", "cause": "y", "fix_hints": [], "confidence": 0.99}'
-    assert llm.parse_reply(reply)["confidence"] == 0.8
+def test_parse_reply_rejects_a_numeric_confidence():
+    reply = '{"category": "x", "cause": "y", "fix_hints": ["h"], "evidence": ["L1"], "confidence": 0.99}'
+    with pytest.raises(llm.LLMMalformed, match="certainty"):
+        llm.parse_reply(reply)
 
 
-def test_parse_reply_handles_bad_confidence():
-    reply = '{"category": "x", "cause": "y", "fix_hints": "one hint", "confidence": "high"}'
-    result = llm.parse_reply(reply)
-    assert result["confidence"] == 0.3
-    assert result["fix_hints"] == ["one hint"]
+def test_parse_reply_rejects_wrong_types():
+    reply = '{"category": "x", "cause": "y", "fix_hints": "one hint", "evidence": ["L1"], "certainty": "low"}'
+    with pytest.raises(llm.LLMMalformed, match="fix_hints"):
+        llm.parse_reply(reply)
 
 
 def test_parse_reply_rejects_non_json():

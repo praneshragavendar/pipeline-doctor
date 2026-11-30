@@ -25,7 +25,8 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 from pipelinedoctor.linter import LintIssue
 
 POLICY_VERSION = 1
-KNOWN_TOOLS = ("search_log", "read_lines", "search_incidents", "get_context", "get_runbook")
+KNOWN_TOOLS = ("search_log", "read_lines", "search_incidents", "get_context", "get_runbook",
+               "read_repo_file", "get_commit_diff", "get_pipeline_config", "compare_runs")
 NAME_FORMAT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")  # step, service and environment names
 ENV_VAR_FORMAT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SCOPE_KINDS = {"services": "--service", "environments": "--environment"}

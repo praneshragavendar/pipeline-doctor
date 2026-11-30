@@ -187,7 +187,7 @@ def doctor_with(tmp_path, data):
 
 FINAL = {"thought": "done", "action": "final", "args": {
     "category": "Deployment", "cause": "sync-assets failed with QX-417.", "fix_hints": ["Check QX-417"],
-    "confidence": 0.6}}
+    "evidence": ["L4"], "certainty": "low"}}
 
 
 def test_disallowed_tool_is_refused_at_dispatch(tmp_path, monkeypatch):

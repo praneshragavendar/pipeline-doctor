@@ -7,7 +7,7 @@ It combines four layers, wired together as an **agent workflow in LangGraph**:
 1. **Rule engine** – fast, deterministic regex rules (YAML) for common failures.
 2. **Knowledge base retrieval** – finds similar past incidents and how they were fixed (the retrieval part of RAG).
 3. **AI investigator agent** – for logs no rule recognises, an LLM investigates on its own: it decides which tool to use next (search the log, read lines around an error, search past incidents), looks at the result, and repeats until it can give a diagnosis. Runs on a **free local model via Ollama** (no API key) or on Claude. Its output is validated and its confidence is capped below rule-based results.
-4. **Self-healing runner** – `pipelinedoctor run -- <build command>` runs your build, diagnoses a failure, and **automatically retries transient failures** (network resets, 503s, rate limits) with backoff. Everything else is reported for a human – a model guess never triggers an action.
+4. **Safe runner** – `pipelinedoctor run -- <build command>` runs your build and diagnoses a failure. With `--allow-retry` (you declare the command safe to run twice) it also retries transient failures (network resets, 503s, rate limits) with backoff. Nothing is retried by default, the build's own exit code is always preserved, and a model guess never triggers an action.
 
 [![CI](https://github.com/Praneshragavendar/pipeline-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/Praneshragavendar/pipeline-doctor/actions/workflows/ci.yml) – the `agent` job runs the investigator on a real local LLM (Ollama, `qwen2.5:7b`) in GitHub Actions and shows each step it took in the job summary.
 
@@ -145,14 +145,25 @@ pipelinedoctor analyze sample_logs/terraform_state_lock.log
 
 Or use Claude instead: `export ANTHROPIC_API_KEY=your-key`. With no LLM at all, unknown logs still get the most similar past fixes and next steps.
 
-### Self-healing runs
+### Running a build through PipelineDoctor
 
 ```bash
-pipelinedoctor run --max-retries 2 -- mvn -B package
-pipelinedoctor run --github-summary -- ./gradlew build     # in GitHub Actions: report goes to the job summary
+pipelinedoctor run -- mvn -B package                          # diagnose a failure, never retry
+pipelinedoctor run --allow-retry -- mvn -B package            # also retry transient failures
+pipelinedoctor run --github-summary -- ./gradlew build        # in GitHub Actions: report goes to the job summary
+pipelinedoctor run --format json -- make test > result.json   # stdout is pure JSON; build output goes to stderr
+pipelinedoctor run --shell -- "make build && make test"       # shell mode: the whole command as ONE argument
 ```
 
-If the build fails with a failure matched by a rule marked `retryable: true` (e.g. `Connection reset by peer`, `503 Service Unavailable`, `429 Too Many Requests`), it waits (5 s, then 10 s, ...) and runs the command again. Any other failure is diagnosed and reported with fix hints, without retrying.
+**Retries are opt-in.** A retry needs both a rule marked `retryable: true` that matched the log (e.g. `Connection reset by peer`, `503 Service Unavailable`, `429 Too Many Requests`) **and** `--allow-retry`, which is you declaring the command safe to run more than once. Don't use it for steps with side effects such as deployments or database migrations. Retries wait 5 s, then 10 s, ... (randomised 50–100% so parallel jobs don't retry together) and stop after `--max-retries` or once the run has taken `--max-retry-time` seconds. Timeouts, signals, start errors and Ctrl-C are never retried.
+
+**The exit code is always the build's.** If the command fails, `run` exits with its exit code even when the diagnosis itself crashes (that error is reported separately). Each attempt is stopped after `--timeout` seconds (default 3600) together with any child processes, and reported with exit code 124. A command that cannot start gives 127.
+
+**Every attempt keeps its own log** in a new folder per run, `.pipelinedoctor/runs/<timestamp>-<id>/attempt-N.log` (or `--log-dir`), so a recovered run still has the log of the failure and parallel runs never overwrite each other. Add `.pipelinedoctor/runs/` to your `.gitignore`.
+
+**JSON output** (`analyze` and `run`) includes `"schema_version": 1`. `analyze` prints one object for one log and a list for several logs.
+
+> **Changed in this version:** `run` no longer retries unless `--allow-retry` is given, and `--log FILE` was replaced by `--log-dir DIR`. Add `--allow-retry` to keep the old behaviour for commands that are safe to repeat.
 
 ### Docker
 
@@ -172,7 +183,10 @@ docker run --rm -v "$PWD/sample_logs:/logs" pipelinedoctor analyze /logs/docker_
 | Anthropic key / model | – | `ANTHROPIC_API_KEY` / `PIPELINEDOCTOR_MODEL` | not set / `claude-haiku-5-5` |
 | LLM timeout (seconds) | – | `PIPELINEDOCTOR_LLM_TIMEOUT` | 300 for Ollama, 60 for Anthropic |
 | Disable LLM | `--no-llm` | – | off |
-| Retries / backoff (`run`) | `--max-retries` / `--backoff` | – | 2 / 5 seconds |
+| Allow retries (`run`) | `--allow-retry` | – | off |
+| Retries / backoff / retry time limit (`run`) | `--max-retries` / `--backoff` / `--max-retry-time` | – | 2 / 5 s / 600 s |
+| Attempt timeout (`run`) | `--timeout` (0 = none) | – | 3600 s |
+| Attempt logs (`run`) | `--log-dir` | – | new `.pipelinedoctor/runs/<id>/` |
 
 ### Adding a rule
 
@@ -190,12 +204,12 @@ docker run --rm -v "$PWD/sample_logs:/logs" pipelinedoctor analyze /logs/docker_
     - Second thing to try.
 ```
 
-Rules are validated on load (required fields, valid regex) so a bad rule fails fast with a clear message.
+Rules and incidents are validated on load with the same checks as `pipelinedoctor lint` (required fields, types, unique ids, valid non-empty regex, real `true`/`false` for `retryable`), so a bad file fails fast with a clear message instead of being silently coerced. A file passed with `--kb` or `PIPELINEDOCTOR_KB` must exist; flags win over environment variables.
 
 ## Use it in your pipeline
 
 - **Jenkins:** see the [`Jenkinsfile`](Jenkinsfile). It lints the rule files (`pipelinedoctor lint --strict`), runs the tests, diagnoses sample logs and publishes JUnit XML results. In your own pipeline, add `pipelinedoctor analyze build.log --format junit > diagnosis.xml` in a `post { failure { ... } }` block and publish it with the `junit` step.
-- **GitHub Actions:** see [`examples/github-actions-diagnose-on-failure.yml`](examples/github-actions-diagnose-on-failure.yml). The build runs through `pipelinedoctor run`, so network blips are retried automatically and any other failure is diagnosed in the job summary.
+- **GitHub Actions:** see [`examples/github-actions-diagnose-on-failure.yml`](examples/github-actions-diagnose-on-failure.yml). The build runs through `pipelinedoctor run --allow-retry`, so network blips are retried and any other failure is diagnosed in the job summary.
 
 ## Project structure
 
@@ -222,7 +236,7 @@ Jenkinsfile         Jenkins pipeline: lint -> test -> smoke test -> JUnit result
 ## Design decisions
 
 - **Rules before AI.** Known failures are answered deterministically, instantly and for free. The LLM is only used for genuinely new patterns, and its confidence is capped at 80% so it never outranks a rule match.
-- **Agent tools are read-only; actions are rule-driven.** The investigator can search and read, but cannot change anything. Retrying a build is decided by a `retryable: true` rule, never by a model guess, so a hallucination can't trigger an action.
+- **Agent tools are read-only; actions are rule-driven.** The investigator can search and read, but cannot change anything. Retrying needs a `retryable: true` rule **and** an explicit `--allow-retry` from the user, never a model guess, so a hallucination can't trigger an action.
 - **Bounded agent loop.** At most 6 tool calls, then the agent must answer; two unusable replies fall back to a single direct question. Ollama's JSON mode keeps small local models on the expected format.
 - **Validate AI output.** The LLM must return JSON; the reply is parsed, type-checked and clipped. A malformed or failed reply degrades to "unknown" instead of crashing the pipeline.
 - **No vector database.** With tens of incidents, TF-IDF in plain Python is fast enough and keeps the tool dependency-light. Swapping in embeddings + a vector store (e.g. ChromaDB) is a contained change in `knowledge.py`.

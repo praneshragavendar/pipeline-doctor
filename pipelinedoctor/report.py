@@ -1,15 +1,37 @@
 """Formatting a Diagnosis for humans (text) or machines (JSON)."""
 
 import json
+import re
 import xml.etree.ElementTree as ET
 from typing import List
 
 from pipelinedoctor.models import Diagnosis
 
 
+SCHEMA_VERSION = 1
+
+
 def to_json(diagnoses: List[Diagnosis]) -> str:
-    payload = [d.to_dict() for d in diagnoses]
+    """One log gives a single JSON object; several logs give a list of objects.
+
+    Every object carries "schema_version" so consumers can detect format changes.
+    """
+    payload = [{"schema_version": SCHEMA_VERSION, **d.to_dict()} for d in diagnoses]
     return json.dumps(payload[0] if len(payload) == 1 else payload, indent=2)
+
+
+# Characters XML 1.0 cannot contain (e.g. NUL, bell, the ESC in terminal colour codes).
+_XML_INVALID = re.compile("[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def _xml_safe(text: str) -> str:
+    return _XML_INVALID.sub("", str(text))
+
+
+def _fence(text: str) -> str:
+    """A code fence longer than any run of backticks in the text, so log lines can't close it."""
+    longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
 
 
 def _cell(text: str, limit: int = 100) -> str:
@@ -61,6 +83,7 @@ def to_markdown(diagnosis: Diagnosis) -> str:
     """Markdown version, used for GitHub Actions job summaries."""
     hints = "\n".join(f"{n}. {h}" for n, h in enumerate(diagnosis.fix_hints, start=1))
     evidence = "\n".join(diagnosis.evidence[:3])
+    fence = _fence(evidence)
     trace = ""
     if diagnosis.agent_trace:
         rows = "\n".join(
@@ -75,7 +98,7 @@ def to_markdown(diagnosis: Diagnosis) -> str:
         f"| **Source:** {diagnosis.source}\n\n"
         f"**Likely cause:** {diagnosis.cause}\n\n"
         f"**How to fix:**\n{hints}\n{trace}\n"
-        f"<details><summary>Evidence</summary>\n\n```\n{evidence}\n```\n</details>\n"
+        f"<details><summary>Evidence</summary>\n\n{fence}\n{evidence}\n{fence}\n</details>\n"
     )
 
 
@@ -93,14 +116,14 @@ def to_junit_xml(diagnoses: List[Diagnosis]) -> str:
         errors=str(sum(d.status == "unknown" for d in diagnoses)),
     )
     for d in diagnoses:
-        case = ET.SubElement(suite, "testcase", classname="pipelinedoctor.diagnosis", name=d.log_file)
+        case = ET.SubElement(suite, "testcase", classname="pipelinedoctor.diagnosis", name=_xml_safe(d.log_file))
         tag = "failure" if d.status == "diagnosed" else "error"
-        details = ET.SubElement(case, tag, message=f"{d.category}: {d.cause}", type=d.rule_id or "UNKNOWN")
-        details.text = "\n".join(
+        details = ET.SubElement(case, tag, message=_xml_safe(f"{d.category}: {d.cause}"), type=d.rule_id or "UNKNOWN")
+        details.text = _xml_safe("\n".join(
             [f"Confidence: {int(d.confidence * 100)}% (source: {d.source})", "How to fix:"]
             + [f"  {n}. {h}" for n, h in enumerate(d.fix_hints, start=1)]
             + ["Evidence:"] + [f"  > {line}" for line in d.evidence]
             + (["Agent investigation:"] + [f"  {_step_line(t)}" for t in d.agent_trace] if d.agent_trace else [])
-        )
+        ))
     ET.indent(suite)
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(suite, encoding="unicode")

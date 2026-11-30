@@ -1,6 +1,7 @@
 # Example: how a team would plug PipelineDoctor into THEIR pipeline.
-# The build runs through `pipelinedoctor run`: network blips are retried automatically,
-# and any other failure is diagnosed in the GitHub Actions job summary.
+# The build runs through `pipelinedoctor run`: any failure is diagnosed in the GitHub Actions
+# job summary. --allow-retry lets network blips be retried; use it only for steps that are
+# safe to run twice (a build is; a deployment or database migration is not).
 # (This file is an example; copy it to .github/workflows/ in a project that has a real build.)
 
 name: Build with PipelineDoctor
@@ -23,4 +24,4 @@ jobs:
       - name: Build (self-healing)
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}  # optional: AI investigation of unknown failures
-        run: pipelinedoctor run --max-retries 2 --github-summary -- mvn -B package
+        run: pipelinedoctor run --allow-retry --max-retries 2 --github-summary -- mvn -B package

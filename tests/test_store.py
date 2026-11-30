@@ -127,10 +127,18 @@ def test_operation_key_ignores_attempts_and_depends_on_parameters():
 def test_github_identity_run_attempt_changes_run_but_not_logical_key():
     env = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "42", "GITHUB_JOB": "build",
            "GITHUB_RUN_ATTEMPT": "1"}
-    first = run_identity(None, "build", env)
-    second = run_identity(None, "build", dict(env, GITHUB_RUN_ATTEMPT="2"))
+    first = run_identity(None, "build", env, command="make")
+    second = run_identity(None, "build", dict(env, GITHUB_RUN_ATTEMPT="2"), command="make")
     assert first.run_key != second.run_key and first.logical_key == second.logical_key
     assert first.identity["provider"] == "github" and first.stable
+
+
+def test_github_identity_needs_a_step_and_tells_commands_apart():
+    env = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "42", "GITHUB_JOB": "build"}
+    assert not run_identity(None, None, env, command="make build").stable  # no --step: never a duplicate
+    build = run_identity(None, "ci", env, command="make build")
+    test = run_identity(None, "ci", env, command="make test")
+    assert build.run_key != test.run_key
 
 
 def test_operation_id_and_fallback_identity():

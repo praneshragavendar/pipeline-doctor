@@ -283,3 +283,23 @@ def test_locked_store_blocks_a_run_with_an_id(env, capsys, monkeypatch):
     monkeypatch.setattr(Store, "claim", lambda *a, **k: (_ for _ in ()).throw(st.StoreError("database is locked")))
     code, _, err = run(env, capsys, "--operation-id", "locked")
     assert code == EXIT_BLOCKED and runs_of(env) == 0
+
+
+def test_two_commands_in_one_github_job_both_run(env, capsys, monkeypatch):
+    for name, value in {"GITHUB_ACTIONS": "true", "GITHUB_RUN_ID": "7", "GITHUB_JOB": "ci",
+                        "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ATTEMPT": "1"}.items():
+        monkeypatch.setenv(name, value)
+    run(env, capsys, code="0")  # no --step
+    run(env, capsys, code="1")
+    run(env, capsys, "--step", "build", code="0")
+    run(env, capsys, "--step", "build", code="1")  # same step, different command
+    assert runs_of(env) == 4
+
+
+def test_same_step_and_command_in_one_github_job_is_a_duplicate(env, capsys, monkeypatch):
+    for name, value in {"GITHUB_ACTIONS": "true", "GITHUB_RUN_ID": "8", "GITHUB_JOB": "ci",
+                        "GITHUB_REPOSITORY": "o/r"}.items():
+        monkeypatch.setenv(name, value)
+    first, _, _ = run(env, capsys, "--step", "build", code="2")
+    second, _, _ = run(env, capsys, "--step", "build", code="2")
+    assert first == second == 2 and runs_of(env) == 1

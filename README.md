@@ -284,6 +284,22 @@ Rules and incidents are validated on load with the same checks as `pipelinedocto
 
 ## Use it in your pipeline
 
+### Diagnose a failed GitHub Actions run
+
+```bash
+GITHUB_TOKEN=... pipelinedoctor analyze-run --repo owner/name --run-id 123456 --github-summary [--comment]
+```
+
+To run it automatically, copy [examples/diagnose-failed-runs.yml](examples/diagnose-failed-runs.yml) into your repository. When your `CI` workflow fails, it calls the reusable workflow [`pipelinedoctor-diagnose.yml`](.github/workflows/pipelinedoctor-diagnose.yml).
+
+- **It only reads.** It fetches the run, its failed jobs and their logs through the GitHub API. It never checks out or runs the code being diagnosed, so it's safe in a privileged `workflow_run` job, even for fork PRs.
+- **Token permissions:** `actions: read`, plus `pull-requests: write` only for `--comment`. The token comes from `GITHUB_TOKEN` or `GH_TOKEN`, never a flag.
+- **Compares with the last good run.** The agent's `compare_runs` tool looks at the same job in the last earlier successful run of the same workflow, branch and event, and lists the error lines that are new. If there is no such run, it says so.
+- **Job summary by default; PR comment opt-in.** With `--comment` there is one comment per pull request and workflow. A hidden marker finds it again, so reruns update it instead of adding another. A create whose response was lost is checked on GitHub before anything is posted again. Comments by other users are never edited. Mentions, images and raw HTML in the report are neutralised.
+- **Pushes and fork PRs have no pull request in your repository**, so the comment is skipped there and the job summary still has the report.
+- **Its exit code is about itself:** 0 when it diagnosed the run, 3 when it couldn't read it. Your CI keeps its own red status.
+- **Limits:** requests time out after 30 s and the whole fetch after 5 minutes. JSON responses are capped at 5 MB and logs at 20 MB. Pagination is followed on the API host only, and log downloads follow GitHub's redirect without sending the token. Rate limits are reported, not retried.
+
 - **Jenkins:** see the [`Jenkinsfile`](Jenkinsfile). It lints the rule files (`pipelinedoctor lint --strict`), runs the tests, diagnoses sample logs and publishes JUnit XML results. In your own pipeline, add `pipelinedoctor analyze build.log --format junit > diagnosis.xml` in a `post { failure { ... } }` block and publish it with the `junit` step.
 - **GitHub Actions:** see [`examples/github-actions-diagnose-on-failure.yml`](examples/github-actions-diagnose-on-failure.yml). The build runs through `pipelinedoctor run --allow-retry`, so network blips are retried and any other failure is diagnosed in the job summary.
 
@@ -300,6 +316,8 @@ pipelinedoctor/
   repo.py           read-only repository view at one commit (repo tools)
   store.py          local SQLite state store: runs, attempts, operations, cache, retention
   lifecycle.py      run ledger: duplicates, crash recovery, retry intents
+  github.py         read-mostly GitHub REST client (runs, jobs, logs, comments)
+  ghrun.py          analyze-run: failed jobs, compare_runs, idempotent report publication
   log_reader.py     robust log reading and error-line extraction
   rules_engine.py   YAML rule loading, validation and matching
   knowledge.py      TF-IDF retrieval over past incidents

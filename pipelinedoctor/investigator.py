@@ -35,7 +35,7 @@ CONTEXT_LINES = 8  # lines shown before/after the first error, so the agent star
 TOOLS = KNOWN_TOOLS + ("final",)
 CONTEXT_TOOLS = ("get_context", "get_runbook")
 REPO_TOOLS = ("read_repo_file", "get_commit_diff", "get_pipeline_config")
-LOG_TOOLS = ("search_log", "read_lines")  # their results show log lines the agent may cite
+LOG_TOOLS = ("search_log", "read_lines", "compare_runs")  # their results show log lines the agent may cite
 
 # Argument schema per tool: name -> (kind, required). Unknown arguments are rejected.
 ARGS: Dict[str, Dict[str, Tuple[str, bool]]] = {
@@ -59,6 +59,7 @@ TOOL_HELP = {
     "read_repo_file": 'read_repo_file      {"path": "src/App.java", "start": N, "end": M} -> lines of a file at the failed commit',
     "get_commit_diff": 'get_commit_diff     {"path": "optional/file"}        -> what changed in the failed commit',
     "get_pipeline_config": 'get_pipeline_config {"name": "file or empty"}        -> CI config files at the commit (empty = list them)',
+    "compare_runs": 'compare_runs        {}                               -> error lines here that the last successful run of this job did not have',
 }
 
 SYSTEM_PROMPT = """You are PipelineDoctor's investigator agent. A CI/CD build failed and no known
@@ -154,9 +155,9 @@ def tool_budget(policy: TeamPolicy) -> int:
     return min(policy.max_tool_calls, MAX_TOOL_CALLS_CAP)
 
 
-def offered_tools(context: TeamContext, repo: Optional[RepoSnapshot] = None) -> List[str]:
+def offered_tools(context: TeamContext, repo: Optional[RepoSnapshot] = None, history=None) -> List[str]:
     """Tools listed in the prompt: allowed by policy and actually available here."""
-    available = [t for t in KNOWN_TOOLS if t != "compare_runs"  # needs a run-history provider (planned)
+    available = [t for t in KNOWN_TOOLS if (t != "compare_runs" or history is not None)  # needs run history
                  and (t not in CONTEXT_TOOLS or context.sources) and (t not in REPO_TOOLS or repo)]
     return [t for t in available if context.policy.tool_refusal(t) is None]
 
@@ -351,7 +352,7 @@ def _repo_tool(action: str, args: Dict[str, Any], repo: Optional[RepoSnapshot]) 
 
 
 def run_tool(action: str, args: Dict[str, Any], text: str, kb: KnowledgeBase,
-             context: Optional[TeamContext] = None, repo: Optional[RepoSnapshot] = None) -> str:
+             context: Optional[TeamContext] = None, repo: Optional[RepoSnapshot] = None, history=None) -> str:
     context = context or TeamContext()
     refusal = context.policy.tool_refusal(action)
     if refusal:  # enforced here, whatever the prompt said or the model asked for
@@ -369,7 +370,9 @@ def run_tool(action: str, args: Dict[str, Any], text: str, kb: KnowledgeBase,
     if action in REPO_TOOLS:
         return _clip(_repo_tool(action, args, repo))
     if action == "compare_runs":
-        return "error: compare_runs needs a run-history provider; none is configured yet"
+        if history is None:
+            return "error: compare_runs needs run history (use `pipelinedoctor analyze-run`); none is available here"
+        return _clip(history.compare(text))
     return f"error: unknown tool '{action}'"
 
 

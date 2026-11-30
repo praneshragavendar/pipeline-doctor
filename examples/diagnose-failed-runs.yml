@@ -1,0 +1,20 @@
+# Copy to .github/workflows/diagnose-failed-runs.yml in your repository.
+# When the "CI" workflow fails, PipelineDoctor reads its logs and writes a diagnosis to this job's
+# summary and (comment: true) to the pull request. Your CI keeps its own red status.
+name: Diagnose failed CI
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+jobs:
+  diagnose:
+    if: github.event.workflow_run.conclusion == 'failure'
+    permissions:
+      actions: read         # read the failed run's jobs and logs
+      pull-requests: write  # only needed for comment: true
+    uses: praneshragavendar/pipeline-doctor/.github/workflows/pipelinedoctor-diagnose.yml@main
+    with:
+      run-id: ${{ github.event.workflow_run.id }}
+      comment: true

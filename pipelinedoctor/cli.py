@@ -10,6 +10,8 @@ Examples:
     pipelinedoctor run --allow-retry -- mvn -B package            # also retry transient failures
     pipelinedoctor run --context .pipelinedoctor --context-revision origin/main --step build --allow-retry -- make
     pipelinedoctor analyze-run --repo owner/name --run-id 123456 --github-summary   # a GitHub Actions run
+    pipelinedoctor feedback add --diagnosis report.json --verdict incorrect --cause "..." --fix "..." \
+        --source OPS-12 --reporter asha                         # was a diagnosis right?
     pipelinedoctor lint
     pipelinedoctor lint --context .pipelinedoctor                 # validate team context and policy
     pipelinedoctor rules
@@ -178,6 +180,39 @@ def build_parser() -> argparse.ArgumentParser:
     ar.add_argument("--state-db", metavar="FILE", help="Reuse finished diagnoses from this state store.")
     add_context_options(ar)
 
+    fb = sub.add_parser("feedback", help="Record whether a diagnosis was right; promote confirmed fixes into your "
+                                         "knowledge base after a second person verifies them.")
+    fbs = fb.add_subparsers(dest="feedback_command", required=True)
+    fb_add = fbs.add_parser("add", help="Record feedback on a diagnosis (saved as unverified).")
+    fb_add.add_argument("--diagnosis", required=True, metavar="FILE",
+                        help="JSON from `analyze --format json` or `analyze-run --format json`.")
+    fb_add.add_argument("--job", help="With analyze-run JSON: which job's diagnosis.")
+    fb_add.add_argument("--verdict", required=True, choices=["correct", "incorrect", "unknown"])
+    fb_add.add_argument("--cause", help="The confirmed cause (required when incorrect).")
+    fb_add.add_argument("--fix", help="What actually fixed it (required when incorrect).")
+    fb_add.add_argument("--source", required=True, help="Ticket, PR or run link that backs this up.")
+    fb_add.add_argument("--reporter", required=True, help="Your name.")
+    add_context_options(fb_add)
+    fb_list = fbs.add_parser("list", help="Show feedback, with conflicts and stale entries marked.")
+    fb_list.add_argument("--status", choices=["unverified", "verified", "rejected", "promoted"])
+    add_context_options(fb_list)
+    fb_verify = fbs.add_parser("verify", help="Confirm someone else's feedback.")
+    fb_verify.add_argument("id", type=int)
+    fb_verify.add_argument("--reviewer", required=True, help="Your name (not the reporter).")
+    fb_reject = fbs.add_parser("reject", help="Reject feedback (e.g. to resolve a conflict).")
+    fb_reject.add_argument("id", type=int)
+    fb_reject.add_argument("--reviewer", required=True, help="Your name.")
+    fb_promote = fbs.add_parser("promote", help="Add verified feedback to your knowledge base file as an incident.")
+    fb_promote.add_argument("id", type=int)
+    fb_promote.add_argument("--approver", required=True, help="Your name (not the reporter).")
+    fb_promote.add_argument("--kb", required=True, metavar="FILE", help="Your knowledge base YAML (created if missing).")
+    fb_promote.add_argument("--accept-stale", action="store_true",
+                            help="Promote even though the context or harness changed since the feedback.")
+    add_context_options(fb_promote)
+    for fb_parser in (fb_add, fb_list, fb_verify, fb_reject, fb_promote):
+        fb_parser.add_argument("--state-db", metavar="FILE",
+                            help="State store (default: .pipelinedoctor/state.db or $PIPELINEDOCTOR_STATE_DB).")
+
     lint = sub.add_parser("lint", help="Validate rules and knowledge-base YAML files (use as a CI gate).")
     lint.add_argument("--rules", help=f"Rules file to lint (default: bundled {DEFAULT_RULES.name}).")
     lint.add_argument("--kb", help=f"Knowledge base file to lint (default: bundled {DEFAULT_KB.name}).")
@@ -272,6 +307,67 @@ def run_analyze_run(args: argparse.Namespace) -> int:
             print(f"\n[pipelinedoctor] {comment}")
     if args.github_summary:
         write_github_summary(report)
+    return EXIT_OK
+
+
+def _load_diagnosis(path: str, job: Optional[str]) -> dict:
+    from pipelinedoctor.feedback import FeedbackError
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise FeedbackError(f"could not read {path}: {exc}") from exc
+    if isinstance(data, dict) and isinstance(data.get("jobs"), list):
+        jobs = [j for j in data["jobs"] if isinstance(j, dict) and (job is None or j.get("job") == job)]
+        if len(jobs) != 1:
+            names = ", ".join(str(j.get("job")) for j in data["jobs"] if isinstance(j, dict))
+            raise FeedbackError(f"pick one job with --job (jobs: {names})")
+        return jobs[0].get("diagnosis") or {}
+    if isinstance(data, list):
+        if len(data) != 1:
+            raise FeedbackError("the file has several diagnoses; save one with `analyze <one log> --format json`")
+        data = data[0]
+    return data if isinstance(data, dict) else {}
+
+
+def run_feedback(args: argparse.Namespace) -> int:
+    from pipelinedoctor import feedback as fb
+
+    db = args.state_db or os.environ.get("PIPELINEDOCTOR_STATE_DB") or str(Path(".pipelinedoctor") / "state.db")
+    try:
+        store = Store(db)
+        digest = context_from_args(args).digest if getattr(args, "context", None) is not None or \
+            os.environ.get("PIPELINEDOCTOR_CONTEXT") else None
+        command = args.feedback_command
+        if command == "add":
+            fid = fb.add(store, _load_diagnosis(args.diagnosis, args.job), args.verdict, args.cause, args.fix,
+                         args.source, args.reporter, digest)
+            print(f"Saved feedback {fid} (unverified). Another person can confirm it with: "
+                  f"pipelinedoctor feedback verify {fid} --reviewer <name>")
+        elif command == "list":
+            records = fb.list_feedback(store, args.status)
+            if not records:
+                print("No feedback yet.")
+            for r in records:
+                flags = []
+                if fb.conflicts(store, r) and r.status in ("unverified", "verified"):
+                    flags.append("CONFLICT")
+                if fb.stale_reason(r, digest):
+                    flags.append("STALE")
+                extra = f" -> {r.incident_id}" if r.incident_id else ""
+                print(f"{r.id:>4}  {r.status:<10} {r.verdict:<9} by {r.reporter:<12} "
+                      f"{(r.cause or '-')[:60]}{extra} {' '.join(flags)}".rstrip())
+        elif command == "verify":
+            fb.verify(store, args.id, args.reviewer)
+            print(f"Feedback {args.id} verified.")
+        elif command == "reject":
+            fb.reject(store, args.id, args.reviewer)
+            print(f"Feedback {args.id} rejected.")
+        elif command == "promote":
+            print(f"Feedback {args.id}: {fb.promote(store, args.id, args.approver, args.kb, digest, args.accept_stale)} "
+                  f"in {args.kb}")
+    except (fb.FeedbackError, StoreError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_INPUT_ERROR
     return EXIT_OK
 
 
@@ -397,6 +493,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return run_run(args)
         if args.command == "analyze-run":
             return run_analyze_run(args)
+        if args.command == "feedback":
+            return run_feedback(args)
         return run_rules(args)
     except RulesError as exc:
         print(f"error: {exc}", file=sys.stderr)

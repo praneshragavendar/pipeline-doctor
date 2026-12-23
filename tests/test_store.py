@@ -206,3 +206,14 @@ def test_cleanup_deletes_only_old_finished_logs_inside_the_runs_folder(db, tmp_p
     assert deleted == 1 and not old_log.exists()
     assert new_log.exists() and busy_log.exists() and outside.exists()
     assert s.run("old") is None and s.run("busy") is not None  # metadata of old finished runs goes too
+
+
+def test_an_older_store_is_upgraded_in_place(db):
+    s = Store(db)
+    rec, _ = s.claim("r1", IDENTITY, "w1", ttl=60)
+    s.conn.execute("DROP TABLE feedback")
+    s.conn.execute("PRAGMA user_version = 1")  # as a PR5 database looked
+    s.close()
+    upgraded = Store(db)
+    assert upgraded.schema_version() == st.SCHEMA_VERSION and upgraded.run("r1").state == "received"
+    assert upgraded.conn.execute("SELECT count(*) FROM feedback").fetchone()[0] == 0

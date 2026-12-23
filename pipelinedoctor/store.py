@@ -6,6 +6,7 @@ What it records (metadata only; never log text, never raw secrets):
 - operations:  side effects PipelineDoctor itself starts (today: retries), written as an intent
                BEFORE they start and updated with the result afterwards
 - cache:       finished diagnoses, keyed by everything that could change the answer
+- feedback:    engineers' verdicts on diagnoses (feedback.py), unverified until a second person checks
 
 Lifecycle (A12):
     received -> executing -> completed
@@ -31,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 BUSY_TIMEOUT_MS = 5000
 
 TRANSITIONS: Dict[str, Tuple[str, ...]] = {
@@ -91,6 +92,28 @@ MIGRATIONS = [
         diagnosis TEXT NOT NULL,
         created_at REAL NOT NULL
     );
+    """,
+    # 2: engineer feedback (feedback.py)
+    """
+    CREATE TABLE feedback (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        subject TEXT NOT NULL,
+        diagnosis TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        cause TEXT,
+        fix TEXT,
+        source TEXT NOT NULL,
+        reporter TEXT NOT NULL,
+        context_digest TEXT,
+        harness INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        verified_by TEXT,
+        approved_by TEXT,
+        incident_id TEXT,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    );
+    CREATE INDEX feedback_subject ON feedback (subject);
     """,
 ]
 

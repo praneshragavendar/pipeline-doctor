@@ -282,6 +282,25 @@ docker run --rm -v "$PWD/sample_logs:/logs" pipelinedoctor analyze /logs/docker_
 
 Rules and incidents are validated on load with the same checks as `pipelinedoctor lint` (required fields, types, unique ids, valid non-empty regex, real `true`/`false` for `retryable`), so a bad file fails fast with a clear message instead of being silently coerced. A file passed with `--kb` or `PIPELINEDOCTOR_KB` must exist; flags win over environment variables.
 
+## Teach it from your fixes
+
+When a diagnosis was wrong (or right), record it. Once a second person confirms it, it can become a new incident in your team's knowledge base, so the next similar failure finds it.
+
+```bash
+pipelinedoctor analyze build.log --format json > diagnosis.json
+pipelinedoctor feedback add --diagnosis diagnosis.json --verdict incorrect \
+    --cause "The asset store token expired." --fix "Rotated the token." --source OPS-12 --reporter asha
+pipelinedoctor feedback verify 1 --reviewer ravi                      # someone other than the reporter
+pipelinedoctor feedback promote 1 --approver meena --kb team-incidents.yaml
+pipelinedoctor analyze next.log --kb team-incidents.yaml              # now uses it
+```
+
+- **Nothing changes on its own.** Feedback starts `unverified`. Only a different person can verify it, only verified feedback can be promoted, and the approver can't be the reporter. Rules and policy are never changed by feedback or by the model.
+- **Conflicts wait.** If two people disagree about the same diagnosis (correct vs incorrect, or different causes), promotion is blocked until one side is rejected. `feedback list` marks them `CONFLICT`.
+- **Stale feedback is flagged.** Feedback given under different team context (pass `--context`) or an older harness is `STALE`, and promoting it needs `--accept-stale`.
+- **Promotion is careful with your file.** It only appends to your own knowledge base (never the bundled one), keeps your comments, checks the result is valid before writing, writes it all at once, and skips a fix that's already there. Each promoted incident records who reported, verified and approved it, and the source.
+- Feedback lives in the state store (`.pipelinedoctor/state.db`). Text is redacted before it's saved.
+
 ## Use it in your pipeline
 
 ### Diagnose a failed GitHub Actions run
@@ -318,6 +337,7 @@ pipelinedoctor/
   lifecycle.py      run ledger: duplicates, crash recovery, retry intents
   github.py         read-mostly GitHub REST client (runs, jobs, logs, comments)
   ghrun.py          analyze-run: failed jobs, compare_runs, idempotent report publication
+  feedback.py       engineer feedback, two-person verification, promotion into a knowledge base
   log_reader.py     robust log reading and error-line extraction
   rules_engine.py   YAML rule loading, validation and matching
   knowledge.py      TF-IDF retrieval over past incidents
